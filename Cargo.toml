@@ -1,0 +1,36 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+repository = "https://github.com/arkavo-org/activity"
+
+[workspace.dependencies]
+# SHA-384 fork of cloudflare/azul. All four crates must use the same rev.
+signed_note = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0" }
+tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
+tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
+
+base64 = "0.22"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+ml-dsa = { version = "0.1", features = ["zeroize"] }
+sha2 = "0.11"
+signature = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+multiple_crate_versions = "allow"
+cargo_common_metadata = "allow"
