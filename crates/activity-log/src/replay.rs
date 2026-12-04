@@ -1,5 +1,5 @@
 use crate::LogError;
-use crate::tiles::{read_bundle, read_hash_tile};
+use crate::tiles::{read_bundle_entry, read_hash_tile, visit_bundle};
 use activity_core::note::{MlDsa87NoteVerifier, open_signed_checkpoint};
 use std::collections::BTreeMap;
 use std::{fs, path::Path};
@@ -37,10 +37,12 @@ pub fn read_entry(
         return Err(LogError::NoSuchEntry);
     }
     let n = index / BUNDLE_LEN;
-    read_bundle(dir, n, bundle_width(checkpoint, n))?
-        .into_iter()
-        .nth((index % BUNDLE_LEN) as usize)
-        .ok_or(LogError::NoSuchEntry)
+    read_bundle_entry(
+        dir,
+        n,
+        bundle_width(checkpoint, n),
+        (index % BUNDLE_LEN) as u32,
+    )
 }
 
 fn bundle_width(checkpoint: &CheckpointText, n: u64) -> u32 {
@@ -78,9 +80,11 @@ pub fn replay(
 
     for n in 0..checkpoint.size().div_ceil(BUNDLE_LEN) {
         let width = bundle_width(&checkpoint, n);
-        for (index, entry) in (n * BUNDLE_LEN..).zip(read_bundle(dir, n, width)?) {
-            f(index, &entry);
-            let mut hash = record_hash(&entry);
+        let base = n * BUNDLE_LEN;
+        visit_bundle(dir, n, width, |offset, entry| {
+            let index = base + u64::from(offset);
+            f(index, entry);
+            let mut hash = record_hash(entry);
             for height in 0..=(index + 1).trailing_zeros() {
                 if height > 0 {
                     let left = subtrees.pop().ok_or(LogError::Corrupt("tree shape"))?;
@@ -97,7 +101,8 @@ pub fn replay(
                 }
             }
             subtrees.push(hash);
-        }
+            Ok(())
+        })?;
     }
 
     let root = subtrees
