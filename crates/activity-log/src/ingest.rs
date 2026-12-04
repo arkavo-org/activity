@@ -65,10 +65,13 @@ struct Pending {
     body: Vec<u8>,
 }
 
-/// Ensures `leader_active` is always cleared even if committing a batch unwinds.
+/// Ensures `leader_active` is cleared and every drained follower gets an error reply if
+/// committing a batch unwinds.
 struct LeaderGuard<'a> {
     queue: &'a Mutex<QueueState>,
     turn: &'a Condvar,
+    leader_id: u64,
+    follower_ids: Vec<u64>,
     active: bool,
 }
 
@@ -76,6 +79,13 @@ impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             let mut state = lock(self.queue);
+            for id in self.follower_ids.drain(..) {
+                state
+                    .done
+                    .entry(id)
+                    .or_insert_with(|| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
+            }
+            state.pending.retain(|item| item.id != self.leader_id);
             state.leader_active = false;
             self.turn.notify_all();
         }
@@ -203,42 +213,10 @@ impl Service {
 
     /// Group-commits verified entries using leader-follower handoff: concurrent arrivals
     /// batch into a single `LogWriter::append` call while sequential callers commit immediately.
-    fn commit_entry(&self, mut item: Pending) -> Reply {
-        let mut state = lock(&self.queue);
-        let id = state.next_id;
-        state.next_id += 1;
-        item.id = id;
-        state.pending.push_back(item);
-
-        loop {
-            if let Some(reply) = state.done.remove(&id) {
-                return reply;
-            }
-            if !state.leader_active {
-                state.leader_active = true;
-                let count = state.pending.len().min(MAX_BATCH_SIZE);
-                let batch: Vec<Pending> = state.pending.drain(..count).collect();
-                drop(state);
-
-                let mut guard = LeaderGuard {
-                    queue: &self.queue,
-                    turn: &self.turn,
-                    active: true,
-                };
-                let replies = self.commit_batch(batch);
-
-                state = lock(&self.queue);
-                state.done.extend(replies);
-                state.leader_active = false;
-                guard.active = false;
-                self.turn.notify_all();
-                continue;
-            }
-            state = self
-                .turn
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+    fn commit_entry(&self, item: Pending) -> Reply {
+        commit_with_group_queue(&self.queue, &self.turn, item, |batch| {
+            self.commit_batch(batch)
+        })
     }
 
     fn commit_batch(&self, batch: Vec<Pending>) -> Vec<(u64, Reply)> {
@@ -305,7 +283,6 @@ impl Service {
         log.failed = true;
         match log.writer.append(&bodies) {
             Ok(range) => {
-                log.failed = false;
                 for (producer, latest) in staged {
                     log.latest.insert(
                         producer,
@@ -316,6 +293,7 @@ impl Service {
                         },
                     );
                 }
+                log.failed = false;
                 for (id, offset) in waiting {
                     replies.push((id, index(range.start + offset as u64)));
                 }
@@ -327,6 +305,53 @@ impl Service {
             }
         }
         replies
+    }
+}
+
+fn commit_with_group_queue(
+    queue: &Mutex<QueueState>,
+    turn: &Condvar,
+    mut item: Pending,
+    mut commit_batch: impl FnMut(Vec<Pending>) -> Vec<(u64, Reply)>,
+) -> Reply {
+    let mut state = lock(queue);
+    let id = state.next_id;
+    state.next_id += 1;
+    item.id = id;
+    state.pending.push_back(item);
+
+    loop {
+        if let Some(reply) = state.done.remove(&id) {
+            return reply;
+        }
+        if !state.leader_active {
+            state.leader_active = true;
+            let count = state.pending.len().min(MAX_BATCH_SIZE);
+            let batch: Vec<Pending> = state.pending.drain(..count).collect();
+            let follower_ids: Vec<u64> = batch
+                .iter()
+                .map(|p| p.id)
+                .filter(|&item_id| item_id != id)
+                .collect();
+            drop(state);
+
+            let mut guard = LeaderGuard {
+                queue,
+                turn,
+                leader_id: id,
+                follower_ids,
+                active: true,
+            };
+            let replies = commit_batch(batch);
+
+            state = lock(queue);
+            state.done.extend(replies);
+            state.leader_active = false;
+            guard.active = false;
+            turn.notify_all();
+            continue;
+        }
+        state = turn.wait(state).unwrap_or_else(PoisonError::into_inner);
     }
 }
 
@@ -345,4 +370,99 @@ fn index(index: u64) -> Reply {
 
 fn error(status: StatusCode, message: impl ToString) -> Reply {
     (status, Json(json!({"error": message.to_string()})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn dummy_pending(seq: u64) -> Pending {
+        Pending {
+            id: 0,
+            producer: "p".into(),
+            seq,
+            envelope_bytes: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn leader_panic_unblocks_batched_followers_without_leaking() {
+        let queue = Arc::new(Mutex::new(QueueState {
+            next_id: 0,
+            leader_active: false,
+            pending: VecDeque::new(),
+            done: HashMap::new(),
+        }));
+        let turn = Arc::new(Condvar::new());
+
+        // Hold leader_active while two requests enqueue so both are drained in one batch.
+        let gate = Arc::new(Barrier::new(3));
+        {
+            let mut state = lock(&queue);
+            state.leader_active = true;
+        }
+
+        let q1 = Arc::clone(&queue);
+        let t1 = Arc::clone(&turn);
+        let g1 = Arc::clone(&gate);
+        let h1 = std::thread::spawn(move || {
+            g1.wait();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                commit_with_group_queue(&q1, &t1, dummy_pending(0), |_batch| {
+                    panic!("simulated leader panic");
+                })
+            }))
+        });
+
+        let q2 = Arc::clone(&queue);
+        let t2 = Arc::clone(&turn);
+        let g2 = Arc::clone(&gate);
+        let h2 = std::thread::spawn(move || {
+            g2.wait();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                commit_with_group_queue(&q2, &t2, dummy_pending(1), |_batch| {
+                    panic!("simulated leader panic");
+                })
+            }))
+        });
+
+        gate.wait();
+        // Wait until both threads have enqueued their Pending items before releasing the gate.
+        loop {
+            let mut state = lock(&queue);
+            if state.pending.len() == 2 {
+                state.leader_active = false;
+                turn.notify_all();
+                break;
+            }
+            drop(state);
+            std::thread::yield_now();
+        }
+
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+
+        // One thread became leader and panicked; the other was batched as a follower and got 500.
+        let (panics, follower_reply) = match (r1, r2) {
+            (Err(_), Ok(reply)) | (Ok(reply), Err(_)) => (1, reply),
+            other => panic!("expected one panic and one 500 reply, got {other:?}"),
+        };
+        assert_eq!(panics, 1);
+        assert_eq!(follower_reply.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Queue state must be clean with no leaked entries in `done` or `pending`.
+        let state = lock(&queue);
+        assert!(!state.leader_active);
+        assert!(state.pending.is_empty());
+        assert!(state.done.is_empty());
+        drop(state);
+
+        // Subsequent commits work normally after recovery from a leader panic.
+        let ok = commit_with_group_queue(&queue, &turn, dummy_pending(2), |batch| {
+            batch.into_iter().map(|p| (p.id, index(42))).collect()
+        });
+        assert_eq!(ok.0, StatusCode::OK);
+    }
 }
