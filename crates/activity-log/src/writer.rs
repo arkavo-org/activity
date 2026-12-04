@@ -32,6 +32,7 @@ impl LogWriter {
     /// Returns an error if another writer has the log open, or if its checkpoint or the tiles
     /// needed to extend it are invalid.
     pub fn open(dir: &Path, origin: &str, signer: MlDsa87NoteSigner) -> Result<Self, LogError> {
+        let dir = &std::path::absolute(dir)?;
         create_dir_durably(dir)?;
         let lock = File::create(dir.join("writer.lock"))?;
         lock.try_lock().map_err(|e| match e {
@@ -44,6 +45,8 @@ impl LogWriter {
             signer,
             _lock: lock,
         };
+        // An earlier run may have stopped before its last checkpoint was durable.
+        File::open(dir)?.sync_all()?;
         if !dir.join("checkpoint").try_exists()? {
             if dir.join("tile").try_exists()? {
                 return Err(LogError::MissingCheckpoint);
@@ -62,12 +65,13 @@ impl LogWriter {
     ///
     /// # Errors
     ///
-    /// If this fails, none of the entries are in the log, and it's safe to try again.
+    /// If this fails, the entries may still be in the log. Check with [`Self::entries_from`] before
+    /// trying again.
     pub fn append(&mut self, entries: &[Vec<u8>]) -> Result<Range<u64>, LogError> {
         if entries.iter().any(|e| e.len() > MAX_ENTRY_LEN) {
             return Err(LogError::EntryTooLarge);
         }
-        // Always start from the checkpoint on disk, so a failed append leaves nothing behind.
+        // An earlier append may have failed partway, so start from the checkpoint on disk.
         let checkpoint = self.checkpoint()?;
         let old_size = checkpoint.size();
         let new_size = old_size + entries.len() as u64;
@@ -100,6 +104,19 @@ impl LogWriter {
             }
         }
         Ok(old_size..new_size)
+    }
+
+    /// Reads the entries from index `start` on, after making sure they're durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they can't be read or made durable.
+    pub fn entries_from(&self, start: u64) -> Result<Vec<Vec<u8>>, LogError> {
+        File::open(&self.dir)?.sync_all()?;
+        let checkpoint = self.checkpoint()?;
+        (start..checkpoint.size())
+            .map(|index| crate::read_entry(&self.dir, &checkpoint, index))
+            .collect()
     }
 
     /// The log's origin name.

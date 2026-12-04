@@ -116,3 +116,27 @@ fn refuses_to_restart_a_log_that_lost_its_checkpoint() {
     fs::remove_file(dir.path().join("checkpoint")).unwrap();
     assert!(try_open(&dir).is_err());
 }
+
+#[test]
+fn replay_detects_altered_and_missing_hash_tiles() {
+    let dir = tempdir().unwrap();
+    open(&dir).append(&batch(600, "a")).unwrap();
+    let is_valid = || replay(dir.path(), ORIGIN, &signer().verifier(), |_, _| ()).is_ok();
+    for tile in ["0/000", "0/001", "0/002.p/88", "1/000.p/2"] {
+        let path = dir.path().join("tile").join(tile);
+        flip_byte(&path);
+        assert!(!is_valid(), "altered {tile}");
+        flip_byte(&path);
+        assert!(is_valid());
+    }
+    fs::remove_file(dir.path().join("tile/0/000")).unwrap();
+    assert!(!is_valid());
+}
+
+#[test]
+fn creates_a_log_at_a_relative_path() {
+    let dir = tempdir().unwrap();
+    std::env::set_current_dir(&dir).unwrap(); // other tests use absolute paths
+    LogWriter::open(Path::new("log"), ORIGIN, signer()).unwrap();
+    assert!(dir.path().join("log/checkpoint").exists());
+}

@@ -7,6 +7,8 @@ use ml_dsa::SigningKey;
 use serde_json::{Value, json};
 use signed_note::KeyName;
 use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::{TempDir, tempdir};
 use tower::ServiceExt;
 
@@ -72,6 +74,25 @@ async fn accepts_in_order_and_is_safe_to_retry() {
     let s = service(&dir); // numbering survives a restart
     assert_eq!(post(&s, first).await, (200, json!({"index": 0})));
     assert_eq!(post(&s, signed(1)).await, (200, json!({"index": 1})));
+}
+
+#[tokio::test]
+async fn resending_after_a_failed_append_does_not_duplicate() {
+    let dir = tempdir().unwrap();
+    let set_mode = |mode| {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let s = service(&dir);
+    assert_eq!(post(&s, signed(0)).await.0, 200);
+    let entry = signed(1);
+    // The new checkpoint is written, but syncing its directory fails.
+    set_mode(0o300);
+    assert_eq!(post(&s, entry.clone()).await.0, 500);
+    assert_eq!(post(&s, entry.clone()).await.0, 500);
+    set_mode(0o700);
+    assert_eq!(post(&s, entry).await, (200, json!({"index": 1})));
+    assert_eq!(post(&s, signed(2)).await, (200, json!({"index": 2})));
+    assert_eq!(check(&dir), 3);
 }
 
 #[tokio::test]

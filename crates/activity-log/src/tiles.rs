@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use tlog_core::{HASH_SIZE, TlogError};
 use tlog_tiles::{PathElem, Tile, TileReader, TlogTile};
 
-/// Reads hash tiles from a log directory. Wrap it in a `TileHashReader` to check them against a
-/// checkpoint.
+/// Reads hash tiles from a log directory.
+///
+/// `TileHashReader` doesn't check every tile it reads, so verify any proof built from these.
 pub struct DirTiles {
     dir: PathBuf,
 }
@@ -29,17 +30,21 @@ impl TileReader for DirTiles {
         tiles
             .iter()
             .map(|tile| {
-                let full =
-                    TlogTile::new(tile.level(), tile.level_index(), TlogTile::FULL_WIDTH, None);
-                let mut data = read_tile(&self.dir, &tile.path(false), &full.path())
-                    .map_err(|e| TlogError::ConditionNotMet(e.to_string()))?;
-                data.truncate(tile.width() as usize * HASH_SIZE);
-                Ok(data)
+                read_hash_tile(&self.dir, tile.level(), tile.level_index(), tile.width())
+                    .map_err(|e| TlogError::ConditionNotMet(e.to_string()))
             })
             .collect()
     }
 
     fn save_tiles(&self, _tiles: &[Tile], _data: &[Vec<u8>]) {}
+}
+
+/// Reads the first `width` hashes of a tile.
+pub(crate) fn read_hash_tile(dir: &Path, level: u8, n: u64, width: u32) -> io::Result<Vec<u8>> {
+    let path = |width| TlogTile::new(level, n, width, None).path();
+    let mut data = read_tile(dir, &path(width), &path(TlogTile::FULL_WIDTH))?;
+    data.truncate(width as usize * HASH_SIZE);
+    Ok(data)
 }
 
 /// Reads a partial tile, or the full tile that replaced it. Both start with the same items.
@@ -104,6 +109,7 @@ pub(crate) fn create_dir_durably(dir: &Path) -> io::Result<()> {
     }
     let parent = dir.parent().ok_or(ErrorKind::InvalidInput)?;
     create_dir_durably(parent)?;
+    let parent = File::open(parent)?;
     fs::create_dir(dir)?;
-    File::open(parent)?.sync_all()
+    parent.sync_all()
 }

@@ -13,8 +13,8 @@ First client: Arkavo Creator activity widget.
 `activity-logd` accepts signed entries from registered producers at `POST /v1/entries`. See the [entry format](docs/entry-format.md).
 
 ```sh
-openssl rand 32 > log.seed      # the log's private key; keep it secret
-mkdir producers                 # one .vkey file per producer
+(umask 077; openssl rand 32 > log.seed)   # the log's private key; keep it secret
+mkdir producers                           # one .vkey file per producer
 cargo run --bin activity-logd -- \
   --dir log --origin activity.arkavo.net/log1 --seed-file log.seed --producers producers
 ```

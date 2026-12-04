@@ -24,6 +24,24 @@ struct Log {
     writer: LogWriter,
     /// Each producer's last entry.
     latest: HashMap<String, Latest>,
+    /// Whether the last append failed. Its entry may be in the log but not in `latest`.
+    failed: bool,
+}
+
+impl Log {
+    /// Adds anything a failed append left in the log to `latest`.
+    fn recover(&mut self) -> Result<(), LogError> {
+        if self.failed {
+            let next = self.latest.values().map(|l| l.index + 1).max().unwrap_or(0);
+            for (index, bytes) in (next..).zip(self.writer.entries_from(next)?) {
+                let (producer, latest) =
+                    read_numbering(index, &bytes).map_err(|_| LogError::Corrupt("entry"))?;
+                self.latest.insert(producer, latest);
+            }
+            self.failed = false;
+        }
+        Ok(())
+    }
 }
 
 struct Latest {
@@ -53,7 +71,11 @@ pub fn router(
     let service = Service {
         origin: writer.origin().to_owned(),
         producers,
-        log: Mutex::new(Log { writer, latest }),
+        log: Mutex::new(Log {
+            writer,
+            latest,
+            failed: false,
+        }),
     };
     Ok(Router::new()
         .route("/v1/entries", post(submit))
@@ -99,6 +121,9 @@ impl Service {
         };
 
         let mut log = self.log.blocking_lock();
+        if let Err(e) = log.recover() {
+            return write_error(&e);
+        }
         let latest = log.latest.get(&producer);
         if let Some(latest) = latest.filter(|l| l.envelope == entry.envelope_bytes) {
             return index(latest.index);
@@ -107,8 +132,10 @@ impl Service {
         if envelope.producer_seq != expected {
             return (StatusCode::CONFLICT, Json(json!({"expected": expected})));
         }
+        log.failed = true;
         match log.writer.append(&[body.to_vec()]) {
             Ok(range) => {
+                log.failed = false;
                 let latest = Latest {
                     seq: expected,
                     index: range.start,
@@ -117,12 +144,14 @@ impl Service {
                 log.latest.insert(producer, latest);
                 index(range.start)
             }
-            Err(e) => {
-                eprintln!("append failed: {e}");
-                error(StatusCode::INTERNAL_SERVER_ERROR, "can't write to the log")
-            }
+            Err(e) => write_error(&e),
         }
     }
+}
+
+fn write_error(e: &LogError) -> Reply {
+    eprintln!("can't write to the log: {e}");
+    error(StatusCode::INTERNAL_SERVER_ERROR, "can't write to the log")
 }
 
 fn index(index: u64) -> Reply {

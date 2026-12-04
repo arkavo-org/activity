@@ -1,8 +1,9 @@
-use crate::{LogError, tiles::read_bundle};
+use crate::LogError;
+use crate::tiles::{read_bundle, read_hash_tile};
 use activity_core::note::{MlDsa87NoteVerifier, open_signed_checkpoint};
 use std::{fs, path::Path};
 use tlog_checkpoint::CheckpointText;
-use tlog_core::{EMPTY_HASH, Hash, node_hash, record_hash};
+use tlog_core::{Hash, HashReader, TlogError, stored_hashes, tree_hash};
 use tlog_tiles::TlogTile;
 
 const BUNDLE_LEN: u64 = TlogTile::FULL_WIDTH as u64;
@@ -45,14 +46,14 @@ fn bundle_width(checkpoint: &CheckpointText, n: u64) -> u32 {
     (checkpoint.size() - n * BUNDLE_LEN).min(BUNDLE_LEN) as u32
 }
 
-/// Reads every entry and checks that together they produce the signed checkpoint's root hash.
+/// Reads every entry and checks that they match the signed checkpoint and all the hash tiles.
 ///
-/// `f` gets each index and entry before the root is checked, so discard what it collected if this
+/// `f` gets each index and entry before anything is checked, so discard what it collected if this
 /// returns an error.
 ///
 /// # Errors
 ///
-/// Returns an error if the checkpoint is invalid or the entries don't match it.
+/// Returns an error if the checkpoint is invalid or anything doesn't match it.
 pub fn replay(
     dir: &Path,
     origin: &str,
@@ -61,27 +62,36 @@ pub fn replay(
 ) -> Result<CheckpointText, LogError> {
     let checkpoint = read_checkpoint(dir, origin, verifier)?;
 
-    // Roots of the complete subtrees so far, largest first.
-    let mut subtrees: Vec<Hash> = Vec::new();
+    let mut hashes = StoredHashes(Vec::new());
     for n in 0..checkpoint.size().div_ceil(BUNDLE_LEN) {
         let width = bundle_width(&checkpoint, n);
         for (index, entry) in (n * BUNDLE_LEN..).zip(read_bundle(dir, n, width)?) {
             f(index, &entry);
-            let mut hash = record_hash(&entry);
-            for _ in 0..(index + 1).trailing_zeros() {
-                let left = subtrees.pop().ok_or(LogError::Corrupt("tree shape"))?;
-                hash = node_hash(left, hash);
-            }
-            subtrees.push(hash);
+            let new = stored_hashes(index, &entry, &hashes)?;
+            hashes.0.extend(new);
         }
     }
-    let root = subtrees
-        .into_iter()
-        .rev()
-        .reduce(|right, left| node_hash(left, right))
-        .unwrap_or(EMPTY_HASH);
-    if root != *checkpoint.hash() {
+    if tree_hash(checkpoint.size(), &hashes)? != *checkpoint.hash() {
         return Err(LogError::Corrupt("entries don't match the checkpoint"));
     }
+    for tile in TlogTile::new_tiles(0, checkpoint.size()) {
+        let data = read_hash_tile(dir, tile.level(), tile.level_index(), tile.width())?;
+        if data != tile.read_data(&hashes)? {
+            return Err(LogError::Corrupt("hash tile"));
+        }
+    }
     Ok(checkpoint)
+}
+
+/// Every hash in the tree, in storage order.
+struct StoredHashes(Vec<Hash>);
+
+impl HashReader for StoredHashes {
+    fn read_hashes(&self, indexes: &[u64]) -> Result<Vec<Hash>, TlogError> {
+        indexes
+            .iter()
+            .map(|i| self.0.get(*i as usize).copied())
+            .collect::<Option<_>>()
+            .ok_or(TlogError::IndexesNotInTree)
+    }
 }
