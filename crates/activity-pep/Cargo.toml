@@ -28,6 +28,15 @@ tokio.workspace = true
 
 [dev-dependencies]
 activity-log.workspace = true
+getrandom.workspace = true
+hmac = "0.13"
 ml-dsa.workspace = true
+# The opentdf crates need Rust 1.91.
+opentdf = { version = "0.25", features = ["cbor"] }
+opentdf-crypto = { version = "0.25", default-features = false, features = ["mlkem"] }
+opentdf-kas = { version = "0.25", default-features = false, features = ["mlkem"] }
+sha2.workspace = true
 tempfile.workspace = true
+tlog_core.workspace = true
+tlog_tiles.workspace = true
 tower.workspace = true

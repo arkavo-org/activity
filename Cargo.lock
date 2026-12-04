@@ -48,30 +48,6 @@ dependencies = [
  "ciborium",
  "clap",
  "coset",
- "ml-dsa",
- "p256",
- "reqwest 0.13.5",
- "rusqlite",
- "serde",
- "serde_json",
- "signed_note",
- "tempfile",
- "thiserror",
- "tokio",
- "tower",
-]
-
-[[package]]
-name = "activity-poc"
-version = "0.1.0"
-dependencies = [
- "activity-core",
- "activity-log",
- "activity-pep",
- "axum",
- "base64 0.22.1",
- "ciborium",
- "coset",
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "ml-dsa",
@@ -80,13 +56,17 @@ dependencies = [
  "opentdf-kas",
  "p256",
  "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "signed_note",
  "tempfile",
+ "thiserror",
  "tlog_core",
  "tlog_tiles",
  "tokio",
+ "tower",
 ]
 
 [[package]]
