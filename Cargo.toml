@@ -14,13 +14,16 @@ repository = "https://github.com/arkavo-org/activity"
 signed_note = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0" }
 tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
 tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
+tlog_tiles = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
 
+activity-core = { path = "crates/activity-core", version = "0.1.0" }
 base64 = "0.22"
 ciborium = "0.2"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 ml-dsa = { version = "0.1", features = ["zeroize"] }
 sha2 = "0.11"
 signature = "3"
+tempfile = "3"
 thiserror = "2"
 
 [workspace.lints.rust]
