@@ -11,10 +11,10 @@ repository = "https://github.com/arkavo-org/activity"
 
 [workspace.dependencies]
 # SHA-384 fork of cloudflare/azul. All four crates must use the same rev.
-signed_note = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0" }
-tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
-tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
-tlog_tiles = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
+signed_note = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
+tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0", features = ["sha384"] }
+tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0", features = ["sha384"] }
+tlog_tiles = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0", features = ["sha384"] }
 
 activity-core = { path = "crates/activity-core", version = "0.1.0" }
 activity-log = { path = "crates/activity-log", version = "0.1.0" }

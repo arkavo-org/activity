@@ -875,7 +875,7 @@ dependencies = [
 [[package]]
 name = "signed_note"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=7dd1119c6cbb97ba05b0455c14afd8072fba3935#7dd1119c6cbb97ba05b0455c14afd8072fba3935"
+source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1002,7 +1002,7 @@ dependencies = [
 [[package]]
 name = "tlog_checkpoint"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=7dd1119c6cbb97ba05b0455c14afd8072fba3935#7dd1119c6cbb97ba05b0455c14afd8072fba3935"
+source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1016,7 +1016,7 @@ dependencies = [
 [[package]]
 name = "tlog_core"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=7dd1119c6cbb97ba05b0455c14afd8072fba3935#7dd1119c6cbb97ba05b0455c14afd8072fba3935"
+source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
 dependencies = [
  "base64",
  "serde",
@@ -1027,7 +1027,7 @@ dependencies = [
 [[package]]
 name = "tlog_tiles"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=7dd1119c6cbb97ba05b0455c14afd8072fba3935#7dd1119c6cbb97ba05b0455c14afd8072fba3935"
+source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
 dependencies = [
  "tlog_core",
 ]
