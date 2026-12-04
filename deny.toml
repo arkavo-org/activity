@@ -33,6 +33,7 @@ allow = [
     "0BSD",
     "Zlib",
     "MPL-2.0",
+    "CDLA-Permissive-2.0", # root certificate list
 ]
 confidence-threshold = 0.8
 
