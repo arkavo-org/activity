@@ -44,12 +44,17 @@ impl Report {
 struct App {
     pep: String,
     account: &'static str,
+    /// What the access token says the user can read.
+    entitlements: Vec<String>,
     producer: Producer,
 }
 
 impl App {
     async fn send(&self, method: reqwest::Method, path: &str, body: Vec<u8>) -> u16 {
-        let claims = tokens::claims(self.account, world::now().cast_signed());
+        let mut claims = tokens::claims(self.account, world::now().cast_signed());
+        let entitlements = self.entitlements.iter().cloned().map(Value::from);
+        let entitlements = Value::Array(entitlements.collect());
+        claims.push(("arkavo_entitlements".into(), entitlements));
         let request = reqwest::Client::new()
             .request(method, format!("{}{path}", self.pep))
             .header(
@@ -119,16 +124,23 @@ async fn run(report: &Report) {
     );
     let registry = Registry::open(&root.path().join("accounts.db"), &eu.app_keys).unwrap();
     let router = api::router(tokens.unwrap(), registry, &eu.origin, &eu.url).unwrap();
-    let app = App {
-        pep: world::serve(router).await,
-        account: "alice",
-        producer: Producer::new(&format!("app-{}", hex(&random::<16>()))),
-    };
     let alice = [sign_in.owner("alice", THIS_MONTH)];
     let bob = [sign_in.owner("bob", THIS_MONTH)];
+    let app = App {
+        pep: world::serve(router).await,
+        account: tokens::ALICE,
+        entitlements: alice.to_vec(),
+        producer: Producer::new(&format!("app-{}", hex(&random::<16>()))),
+    };
     let mut stream = vec![];
     ciborium::into_writer(&Value::Map(vec![(1.into(), 2.into())]), &mut stream).unwrap();
     report.check("the app registers its key", app.register(&eu).await == 200);
+    let part = (Core, stream.as_slice(), bob.as_slice());
+    let entry = app.producer.entry(&eu, PUBLISHED, &kas_key, &[part]);
+    report.check(
+        "it can't publish under someone else's pseudonym",
+        app.publish(entry).await == 400,
+    );
     let part = (Core, stream.as_slice(), alice.as_slice());
     let entry = app.producer.entry(&eu, PUBLISHED, &kas_key, &[part]);
     report.check(

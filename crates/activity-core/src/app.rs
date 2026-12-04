@@ -5,6 +5,9 @@ use ml_dsa::{MlDsa87, SigningKey};
 
 /// Profile of "published a recording or stream" entries.
 pub const PUBLISHED: &str = "app.published.v1";
+/// Start of the attribute that lets someone read their own entries for a month. The rest is their
+/// pseudonym for that month.
+pub const OWNER: &str = "https://arkavo.net/attr/log-reader/value/owner-";
 
 const REGISTRATION_CONTEXT: &[u8] = b"activity.arkavo.net/registration/v1";
 

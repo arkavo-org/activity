@@ -30,6 +30,14 @@ pub enum TokenError {
     KeysUnavailable,
 }
 
+/// Who a token belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Person {
+    pub account: String,
+    /// Attributes that decide what they can read.
+    pub entitlements: Vec<String>,
+}
+
 /// Checks people's access tokens.
 pub struct TokenVerifier {
     keys_url: String,
@@ -64,12 +72,12 @@ impl TokenVerifier {
         })
     }
 
-    /// Returns the account of the person the token belongs to. `now` is in Unix seconds.
+    /// Returns the person the token belongs to. `now` is in Unix seconds.
     ///
     /// # Errors
     ///
     /// Returns an error if the token isn't valid or the keys to check it can't be fetched.
-    pub async fn account(&self, token: &str, now: i64) -> Result<String, TokenError> {
+    pub async fn person(&self, token: &str, now: i64) -> Result<Person, TokenError> {
         let sign1 = decode(token).ok_or(TokenError::Invalid)?;
         let key = self.key(&sign1.protected.header.key_id, now).await?;
         sign1
@@ -78,10 +86,10 @@ impl TokenVerifier {
             })
             .map_err(|_| TokenError::Invalid)?;
         let payload = sign1.payload.as_deref().unwrap_or_default();
-        self.read_account(payload, now).ok_or(TokenError::Invalid)
+        self.read_person(payload, now).ok_or(TokenError::Invalid)
     }
 
-    fn read_account(&self, payload: &[u8], now: i64) -> Option<String> {
+    fn read_person(&self, payload: &[u8], now: i64) -> Option<Person> {
         let claims: Value = ciborium::from_reader(payload).ok()?;
         let claims = claims.as_map()?;
         let repeats = |i: usize| claims[..i].iter().any(|(k, _)| *k == claims[i].0);
@@ -107,7 +115,15 @@ impl TokenVerifier {
         }
         // Service accounts have IDs like `client:<name>`.
         let account = get("arkavo_account_id".into())?.as_text()?;
-        is_uuid(account).then(|| account.to_owned())
+        let entitlements = get("arkavo_entitlements".into()).and_then(Value::as_array);
+        let entitlements = entitlements
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_text);
+        is_uuid(account).then(|| Person {
+            account: account.to_owned(),
+            entitlements: entitlements.map(str::to_owned).collect(),
+        })
     }
 
     async fn key(&self, kid: &[u8], now: i64) -> Result<VerifyingKey, TokenError> {
