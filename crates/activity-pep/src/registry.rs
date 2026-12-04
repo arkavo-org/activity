@@ -72,7 +72,7 @@ impl Registry {
         }
         let file = self.app_keys.join(format!("{id}.vkey"));
         let vkey = key.to_vkey();
-        let db = self.db();
+        let db = self.current_links(now)?;
         let owner: Option<String> = db
             .query_row("SELECT account FROM producers WHERE id = ?1", [id], |row| {
                 row.get(0)
@@ -111,13 +111,12 @@ impl Registry {
         time_bucket: i64,
         now: i64,
     ) -> Result<bool, RegistryError> {
-        Ok(self.db().query_row(
+        Ok(self.current_links(now)?.query_row(
             "SELECT EXISTS (
                 SELECT 1 FROM producers
                 WHERE id = ?1 AND account = ?2
                 AND month = strftime('%Y-%m', ?3, 'unixepoch')
                 AND ?3 <= ?4 + 3600
-                AND ?4 < unixepoch(month || '-01', '+1 month', '+7 days')
             )",
             params![producer, account, time_bucket, now],
             |row| row.get(0),
@@ -136,6 +135,16 @@ impl Registry {
         Ok(())
     }
 
+    /// The database, once links that can't be used any more have been deleted.
+    fn current_links(&self, now: i64) -> Result<MutexGuard<'_, Connection>, RegistryError> {
+        let db = self.db();
+        db.execute(
+            "DELETE FROM producers WHERE ?1 >= unixepoch(month || '-01', '+1 month', '+7 days')",
+            [now],
+        )?;
+        Ok(db)
+    }
+
     fn db(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -151,6 +160,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     const APP: &str = "app-000102030405060708090a0b0c0d0e0f";
+    const ACCOUNT: &str = "0f3c1f5e-aaaa-4bbb-8ccc-123456789abc";
     const DEC4: i64 = 1_796_342_400;
     const NOVEMBER: i64 = 1_796_079_600;
     const END_OF_DECEMBER: i64 = 1_798_758_000;
@@ -163,6 +173,11 @@ mod tests {
     fn registry(dir: &TempDir) -> (Registry, PathBuf) {
         let apps = dir.path().join("producers/apps");
         (Registry::open(&dir.path().join("db"), &apps).unwrap(), apps)
+    }
+
+    fn is_stored(dir: &TempDir) -> bool {
+        let db = std::fs::read(dir.path().join("db")).unwrap();
+        db.windows(ACCOUNT.len()).any(|w| w == ACCOUNT.as_bytes())
     }
 
     #[test]
@@ -206,22 +221,30 @@ mod tests {
     }
 
     #[test]
+    fn expired_links_are_erased() {
+        let dir = tempdir().unwrap();
+        let (registry, _) = registry(&dir);
+        registry.register(ACCOUNT, &key(APP, 1), DEC4).unwrap();
+        registry
+            .may_publish("bob", "other", JAN8, JAN8 - 1)
+            .unwrap();
+        assert!(is_stored(&dir));
+        registry.may_publish("bob", "other", JAN8, JAN8).unwrap();
+        assert!(!is_stored(&dir));
+    }
+
+    #[test]
     fn forget_erases_the_account() {
         let dir = tempdir().unwrap();
         let (registry, apps) = registry(&dir);
-        let account = "0f3c1f5e-aaaa-4bbb-8ccc-123456789abc";
-        let stored = || {
-            let db = std::fs::read(dir.path().join("db")).unwrap();
-            db.windows(account.len()).any(|w| w == account.as_bytes())
-        };
-        registry.register(account, &key(APP, 1), DEC4).unwrap();
-        assert!(stored());
+        registry.register(ACCOUNT, &key(APP, 1), DEC4).unwrap();
+        assert!(is_stored(&dir));
         let mode = fs::metadata(dir.path().join("db")).unwrap().mode();
         assert_eq!(mode & 0o077, 0, "others can read the links");
-        registry.forget(account).unwrap();
-        assert!(!stored());
-        assert!(!registry.may_publish(account, APP, DEC4, DEC4).unwrap());
-        let again = registry.register(account, &key(APP, 1), DEC4);
+        registry.forget(ACCOUNT).unwrap();
+        assert!(!is_stored(&dir));
+        assert!(!registry.may_publish(ACCOUNT, APP, DEC4, DEC4).unwrap());
+        let again = registry.register(ACCOUNT, &key(APP, 1), DEC4);
         assert!(matches!(again, Err(RegistryError::Taken)));
         assert!(apps.join(format!("{APP}.vkey")).exists());
     }

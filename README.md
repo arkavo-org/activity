@@ -32,7 +32,7 @@ cargo run --bin activity-pepd -- \
   --db accounts.db --producers producers --origin activity.arkavo.net/test
 ```
 
-`accounts.db` links accounts to their keys. It's personal data: keep it private, and make sure backups honour deletions too. The service listens on `127.0.0.1:8601` and has no TLS.
+`accounts.db` links accounts to their keys. It's personal data: keep it private, and make sure backups honour deletions too. Each link is deleted at the first request after it stops being usable, 7 days after its month ends. The service listens on `127.0.0.1:8601` and has no TLS.
 
 Nothing but the publishing service and the KASes should be able to reach `activity-logd`.
 
