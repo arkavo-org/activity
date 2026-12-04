@@ -17,7 +17,9 @@ use tokio::sync::Mutex;
 const CWT_TAG: [u8; 2] = [0xd8, 0x3d];
 /// Allowed difference between clocks, in seconds.
 const SKEW: i64 = 60;
-const REFETCH_SECS: i64 = 10;
+const REFETCH_SECS: u64 = 10;
+/// How long keys are trusted before checking that they haven't been withdrawn.
+const MAX_KEY_AGE_SECS: u64 = 300;
 
 /// Why a token wasn't accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -34,7 +36,8 @@ pub struct TokenVerifier {
     issuer: String,
     audience: String,
     http: Client,
-    keys: RwLock<HashMap<Vec<u8>, VerifyingKey>>,
+    /// The keys, and when they were fetched.
+    keys: RwLock<(i64, HashMap<Vec<u8>, VerifyingKey>)>,
     last_fetch: Mutex<Option<(i64, Result<(), TokenError>)>>,
 }
 
@@ -108,30 +111,35 @@ impl TokenVerifier {
     }
 
     async fn key(&self, kid: &[u8], now: i64) -> Result<VerifyingKey, TokenError> {
-        if let Some(key) = self.known_key(kid) {
+        if let Some(key) = self.known_key(kid, now) {
             return Ok(key);
         }
-        // The identity service may have new keys. Others wait here for the same answer.
+        // The identity service may have changed its keys. Others wait here for the same answer.
         let mut last_fetch = self.last_fetch.lock().await;
-        let recent = last_fetch.filter(|(at, _)| now.abs_diff(*at) < REFETCH_SECS.unsigned_abs());
+        let recent = last_fetch.filter(|(at, _)| now.abs_diff(*at) < REFETCH_SECS);
         let result = match recent {
             Some((_, result)) => result,
             None => {
-                let result = self.fetch_keys().await.ok_or(TokenError::KeysUnavailable);
+                let result = self
+                    .fetch_keys(now)
+                    .await
+                    .ok_or(TokenError::KeysUnavailable);
                 *last_fetch = Some((now, result));
                 result
             }
         };
-        self.known_key(kid)
+        self.known_key(kid, now)
             .ok_or(result.err().unwrap_or(TokenError::Invalid))
     }
 
-    fn known_key(&self, kid: &[u8]) -> Option<VerifyingKey> {
+    fn known_key(&self, kid: &[u8], now: i64) -> Option<VerifyingKey> {
         let keys = self.keys.read().unwrap_or_else(PoisonError::into_inner);
-        keys.get(kid).copied()
+        let (fetched, keys) = &*keys;
+        let is_fresh = now.abs_diff(*fetched) < MAX_KEY_AGE_SECS;
+        keys.get(kid).filter(|_| is_fresh).copied()
     }
 
-    async fn fetch_keys(&self) -> Option<()> {
+    async fn fetch_keys(&self, now: i64) -> Option<()> {
         let response = self.http.get(&self.keys_url).send().await.ok()?;
         let body = response.error_for_status().ok()?.bytes().await.ok()?;
         let keys: Value = ciborium::from_reader(&body[..]).ok()?;
@@ -144,7 +152,7 @@ impl TokenVerifier {
         if keys.is_empty() {
             return None;
         }
-        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
+        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = (now, keys);
         Some(())
     }
 }

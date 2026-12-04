@@ -95,6 +95,26 @@ async fn fetches_new_keys_at_most_every_10_seconds() {
 }
 
 #[tokio::test]
+async fn withdrawn_keys_stop_working_after_5_minutes() {
+    let server = KeyServer::start("a", "b").await;
+    let tokens = verifier(&server.url);
+    let [old, new] = ["a", "b"].map(|kid| mint(kid, claims(ALICE, NOW)));
+    for (after, requests) in [(0, 1), (299, 1), (300, 2), (599, 2)] {
+        let result = tokens.account(&old, NOW + after).await;
+        assert_eq!(result, Ok(ALICE.into()), "{after}");
+        assert_eq!(server.requests.load(Ordering::SeqCst), requests, "{after}");
+    }
+    let result = tokens.account(&old, NOW + 600).await;
+    assert_eq!(result, Err(TokenError::Invalid));
+    assert_eq!(tokens.account(&new, NOW + 600).await, Ok(ALICE.into()));
+
+    server.stop().await;
+    assert_eq!(tokens.account(&new, NOW + 899).await, Ok(ALICE.into()));
+    let result = tokens.account(&new, NOW + 900).await;
+    assert_eq!(result, Err(TokenError::KeysUnavailable));
+}
+
+#[tokio::test]
 async fn reports_missing_keys() {
     let server = KeyServer::start("a", "b").await;
     let tokens = verifier(&server.url);

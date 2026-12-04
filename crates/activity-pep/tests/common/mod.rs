@@ -62,14 +62,16 @@ pub struct KeyServer {
 }
 
 impl KeyServer {
-    /// Serves the public key called `first`, then `second` as well from the second request on.
+    /// Replaces the key called `first` with `second`. The first request gets `first`, the next gets
+    /// both, and the rest get `second`.
     pub async fn start(first: &'static str, second: &'static str) -> Self {
         let requests = Arc::new(AtomicUsize::new(0));
         let count = requests.clone();
         let keys = move || async move {
             let kids = match count.fetch_add(1, Ordering::SeqCst) {
                 0 => vec![first],
-                _ => vec![first, second],
+                1 => vec![first, second],
+                _ => vec![second],
             };
             let keys = kids.into_iter().map(|kid| {
                 let point = signing_key(kid).verifying_key().to_sec1_point(false);
