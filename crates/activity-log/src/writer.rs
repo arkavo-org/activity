@@ -102,6 +102,21 @@ impl LogWriter {
         Ok(old_size..new_size)
     }
 
+    /// The log's origin name.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Runs [`crate::replay()`] on this log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the log is corrupt.
+    pub fn replay(&self, f: impl FnMut(u64, &[u8])) -> Result<CheckpointText, LogError> {
+        crate::replay(&self.dir, &self.origin, &self.signer.verifier(), f)
+    }
+
     fn write_bundles(
         &self,
         old_size: u64,

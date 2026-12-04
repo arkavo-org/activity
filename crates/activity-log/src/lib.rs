@@ -1,5 +1,6 @@
 //! A single-writer, append-only activity log stored as C2SP tiles on disk.
 
+pub mod ingest;
 mod replay;
 mod tiles;
 mod writer;
