@@ -1,0 +1,68 @@
+//! Hashes the parts of a TDF-CBOR document that a log entry commits to.
+//!
+//! The document is never decrypted or changed.
+
+use crate::entry::EntryError;
+use ciborium::Value;
+use sha2::{Digest, Sha384};
+
+const SELF_DESCRIBED_CBOR: u64 = 55799;
+
+/// SHA-384 hashes of a TDF-CBOR document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TdfDigests {
+    /// The whole document.
+    pub tdf: [u8; 48],
+    /// The encrypted payload.
+    pub ciphertext: [u8; 48],
+    /// The policy.
+    pub policy: [u8; 48],
+}
+
+/// Hashes a TDF-CBOR document with an inline encrypted payload.
+///
+/// # Errors
+///
+/// Returns an error for anything else, including unencrypted payloads.
+pub fn digests(tdf: &[u8]) -> Result<TdfDigests, EntryError> {
+    let mut root: Value =
+        ciborium::from_reader(tdf).map_err(|_| EntryError::Malformed("TDF-CBOR part"))?;
+    if let Value::Tag(SELF_DESCRIBED_CBOR, inner) = root {
+        root = *inner;
+    }
+    let policy = get(&root, &[4, 1, 5]).and_then(Value::as_bytes);
+    let payload = get(&root, &[5]);
+    let field = |key| payload.and_then(|p| get(p, &[key]));
+    let ciphertext = field(6).and_then(Value::as_bytes);
+    let is_inline_binary =
+        field(1).and_then(as_u64) == Some(0) && field(2).and_then(as_u64) == Some(0);
+    let is_encrypted = field(4).and_then(Value::as_bool) == Some(true);
+    let is_cbor_tdf = get(&root, &[1]).and_then(Value::as_text) == Some("cbor");
+    match (policy, ciphertext) {
+        (Some(policy), Some(ciphertext)) if is_cbor_tdf && is_inline_binary && is_encrypted => {
+            Ok(TdfDigests {
+                tdf: Sha384::digest(tdf).into(),
+                ciphertext: Sha384::digest(ciphertext).into(),
+                policy: Sha384::digest(policy).into(),
+            })
+        }
+        _ => Err(EntryError::Malformed("TDF-CBOR part")),
+    }
+}
+
+fn as_u64(value: &Value) -> Option<u64> {
+    value.as_integer().and_then(|i| u64::try_from(i).ok())
+}
+
+/// Follows integer map keys from `value`. Duplicate keys count as missing, because other readers
+/// might pick a different one.
+fn get<'a>(value: &'a Value, path: &[u64]) -> Option<&'a Value> {
+    path.iter().try_fold(value, |value, key| {
+        let mut found = value
+            .as_map()?
+            .iter()
+            .filter(|(k, _)| as_u64(k) == Some(*key));
+        let (_, value) = found.next()?;
+        found.next().is_none().then_some(value)
+    })
+}
