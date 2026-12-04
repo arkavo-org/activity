@@ -5,6 +5,7 @@
 use crate::{note, tdf};
 use ciborium::Value;
 use ml_dsa::{MlDsa87, SigningKey, VerifyingKey};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
 /// Largest encoded entry. Tile entry bundles use 16-bit length prefixes.
@@ -277,16 +278,21 @@ impl Entry {
     ///
     /// Returns an error if the envelope is malformed, the signature is invalid, the origin
     /// doesn't match, or any part doesn't match the envelope.
-    pub fn verify_with<'k>(
+    pub fn verify_with<K: Borrow<VerifyingKey<MlDsa87>>>(
         &self,
         origin: &str,
-        key_for: impl FnOnce(&str) -> Option<&'k VerifyingKey<MlDsa87>>,
+        key_for: impl FnOnce(&str) -> Option<K>,
     ) -> Result<Option<Envelope>, EntryError> {
         let envelope = self.envelope()?;
         let Some(key) = key_for(&envelope.producer_id) else {
             return Ok(None);
         };
-        if !note::verify(key, &self.envelope_bytes, ENVELOPE_CONTEXT, &self.signature) {
+        if !note::verify(
+            key.borrow(),
+            &self.envelope_bytes,
+            ENVELOPE_CONTEXT,
+            &self.signature,
+        ) {
             return Err(EntryError::BadSignature);
         }
         self.verify_envelope(origin, envelope).map(Some)

@@ -90,6 +90,12 @@ impl MlDsa87NoteVerifier {
     }
 }
 
+impl std::borrow::Borrow<VerifyingKey<MlDsa87>> for MlDsa87NoteVerifier {
+    fn borrow(&self) -> &VerifyingKey<MlDsa87> {
+        &self.key
+    }
+}
+
 impl NoteVerifier for MlDsa87NoteVerifier {
     fn name(&self) -> &KeyName {
         &self.name
