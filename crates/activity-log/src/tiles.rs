@@ -9,7 +9,7 @@ use tlog_tiles::{PathElem, Tile, TileReader, TlogTile};
 
 /// Reads hash tiles from a log directory.
 ///
-/// `TileHashReader` doesn't check every tile it reads, so verify any proof built from these.
+/// These come straight from disk, so always verify proofs built from them.
 pub struct DirTiles {
     dir: PathBuf,
 }
