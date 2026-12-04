@@ -3,7 +3,7 @@
 
 mod common;
 
-use activity_core::app::{self, PUBLISHED};
+use activity_core::app::{self, OWNER, PUBLISHED};
 use activity_core::entry::{Entry, Envelope, PartKind};
 use activity_core::note::MlDsa87NoteSigner;
 use activity_log::{LogWriter, ingest, replay};
@@ -22,6 +22,14 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "activity.arkavo.net/test";
 const APP: &str = "app-000102030405060708090a0b0c0d0e0f";
+
+/// An attribute that lots of people have.
+const OTHER_ATTRIBUTE: &str = "https://arkavo.ai/attr/tdf/value/create";
+
+/// The attribute that lets an account read its own entries.
+fn owner(account: &str) -> String {
+    format!("{OWNER}{}", account.replace('-', ""))
+}
 
 type Change = fn(&mut Envelope);
 
@@ -71,7 +79,11 @@ impl Services {
 
     async fn send(&self, request: &str, account: &str, body: Vec<u8>) -> (u16, Value) {
         let (method, path) = request.split_once(' ').unwrap();
-        let token = mint("a", claims(account, now()));
+        let mut claims = claims(account, now());
+        let entitlements = [owner(account), OTHER_ATTRIBUTE.into()].map(Into::into);
+        let entitlements = ciborium::Value::Array(entitlements.into());
+        claims.push(("arkavo_entitlements".into(), entitlements));
+        let token = mint("a", claims);
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -133,14 +145,15 @@ fn entry(seq: u64, change: impl FnOnce(&mut Envelope)) -> Vec<u8> {
     Entry::sign(&envelope, vector.parts, &key).unwrap().encode()
 }
 
-/// An entry that's valid apart from its core part's policy.
-fn entry_with_policy(old: &str, new: &str) -> Vec<u8> {
+/// An entry whose core part has this policy.
+fn entry_with_policy(policy: &str) -> Vec<u8> {
+    let old = br#"X5{"uuid":"1","body":{"dataAttributes":[],"dissem":[]}}"#;
     let mut entry = Entry::decode(&entry(0, |_| ())).unwrap();
     let mut envelope = entry.envelope().unwrap();
     let part = entry.parts.get_mut(&PartKind::Core).unwrap();
-    let at = part.windows(old.len()).position(|w| w == old.as_bytes());
-    let at = at.unwrap();
-    part[at..at + old.len()].copy_from_slice(new.as_bytes());
+    let at = part.windows(old.len()).position(|w| w == old).unwrap();
+    let new = [&[b'X', policy.len().try_into().unwrap()], policy.as_bytes()].concat();
+    part.splice(at..at + old.len(), new);
     let digests = activity_core::tdf::digests(part).unwrap();
     let part_ref = envelope.parts.get_mut(&PartKind::Core).unwrap();
     part_ref.tdf_hash = digests.tdf;
@@ -197,26 +210,33 @@ async fn refuses_what_apps_may_not_publish() {
 }
 
 #[tokio::test]
-async fn refuses_readable_policy_attributes() {
+async fn policies_can_only_name_the_caller() {
     let s = Services::start().await;
     assert_eq!(s.register(ALICE).await.0, 200);
-    let policy = r#"{"uuid":"1","body":{"dataAttributes":[],"dissem":[]}}"#;
-    // Each has the same length as `policy`, so that the document stays valid.
+    let policy = |attribute: &str| {
+        let attributes = json!([{"attribute": attribute}]);
+        json!({"uuid": "1", "body": {"dataAttributes": attributes, "dissem": []}}).to_string()
+    };
+    let own = json!({"attribute": owner(ALICE)});
+    let body = json!({"dataAttributes": [own, own], "dissem": []});
     let refused = [
-        r#"{"uuid":"","body":{"dataAttributes":[1],"dissem":[]}}"#,
-        r#"{"uuid":"","body":{"dataAttributes":[],"dissem":[1]}}"#,
+        // Naming two months' pseudonyms would link them.
+        json!({"uuid": "", "body": body}).to_string(),
+        policy(&owner(BOB)),
+        policy(OTHER_ATTRIBUTE),
+        policy("bob@example.com"),
+        r#"{"uuid":"1","body":{"dataAttributes":[],"dissem":["bob@example.com"]}}"#.into(),
         // The KAS ignores case and merges repeated keys.
-        r#"{"uuid":"1","body":{"DataAttributes":[],"dissem":[]}}"#,
-        r#"{"body":{"dissem":[1]},"body":{},"uuid":"1234567890"}"#,
-        r#"["uuid","1","body",["dataAttributes",[],"dissem",[]]]"#,
+        r#"{"uuid":"1","body":{"dataAttributes":[],"dissem":[],"Dissem":[1]}}"#.into(),
+        r#"{"uuid":"1","body":{"dissem":[1]},"body":{"dataAttributes":[],"dissem":[]}}"#.into(),
+        "junk".into(),
     ];
-    for changed in refused {
-        assert_eq!(changed.len(), policy.len(), "{changed}");
-        let entry = entry_with_policy(policy, changed);
-        assert_eq!(s.publish(ALICE, entry).await.0, 400, "{changed}");
+    for policy in refused {
+        let result = s.publish(ALICE, entry_with_policy(&policy)).await;
+        assert_eq!(result.0, 400, "{policy}");
     }
-    let entry = entry_with_policy(policy, policy);
-    assert_eq!(s.publish(ALICE, entry).await.0, 200);
+    let result = s.publish(ALICE, entry_with_policy(&policy(&owner(ALICE))));
+    assert_eq!(result.await.0, 200);
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 //! HTTP API for apps.
 
 use crate::registry::{Registry, RegistryError};
-use crate::token::{TokenError, TokenVerifier};
-use activity_core::app::{self, PUBLISHED};
+use crate::token::{Person, TokenError, TokenVerifier};
+use activity_core::app::{self, OWNER, PUBLISHED};
 use activity_core::entry::{Entry, MAX_ENTRY_LEN, PartKind};
 use activity_core::note::MlDsa87NoteVerifier;
 use axum::body::Bytes;
@@ -70,7 +70,7 @@ async fn register(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let (account, now) = service.limited_caller(&headers).await?;
+    let (Person { account, .. }, now) = service.limited_caller(&headers).await?;
     let bad_request = |message| error(StatusCode::BAD_REQUEST, message);
     let body: Value = serde_json::from_slice(&body).map_err(|_| bad_request("malformed JSON"))?;
     let field = |name: &str| body[name].as_str().unwrap_or_default();
@@ -93,7 +93,7 @@ async fn forget(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let (account, _) = service.caller(&headers).await?;
+    let (Person { account, .. }, _) = service.caller(&headers).await?;
     service
         .with_registry(move |registry| registry.forget(&account))
         .await?;
@@ -105,7 +105,7 @@ async fn publish(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let (account, now) = service.limited_caller(&headers).await?;
+    let (person, now) = service.limited_caller(&headers).await?;
     let malformed = |e| error(StatusCode::BAD_REQUEST, e);
     // The log checks the signature.
     let entry = Entry::decode(&body).map_err(malformed)?;
@@ -117,13 +117,13 @@ async fn publish(
         let message = format!("apps can only publish {PUBLISHED} entries with just a core part");
         return Err(error(StatusCode::BAD_REQUEST, message));
     }
-    if !entry.parts.values().all(|part| has_empty_policy(part)) {
-        let message = "the policy can't have attributes or dissem entries: anyone can read it";
+    if !entry.parts.values().all(|part| names_only(&person, part)) {
+        let message = "the policy can only have one log-reader attribute, from the access token";
         return Err(error(StatusCode::BAD_REQUEST, message));
     }
     let hour = i64::try_from(envelope.time_bucket).unwrap_or(i64::MAX);
     let allowed = service
-        .with_registry(move |r| r.may_publish(&account, &envelope.producer_id, hour, now))
+        .with_registry(move |r| r.may_publish(&person.account, &envelope.producer_id, hour, now))
         .await?;
     if !allowed {
         let message = "this key isn't registered to you, or doesn't cover the entry's time";
@@ -139,37 +139,37 @@ async fn publish(
 }
 
 impl Service {
-    /// Returns the caller's account and the time.
-    async fn caller(&self, headers: &HeaderMap) -> Result<(String, i64), Response> {
+    /// Returns the caller and the time.
+    async fn caller(&self, headers: &HeaderMap) -> Result<(Person, i64), Response> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_or(0, |now| now.as_secs().cast_signed());
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
             .unwrap_or_default();
-        let account = self.tokens.account(token, now).await.map_err(|e| {
+        let person = self.tokens.person(token, now).await.map_err(|e| {
             let status = match e {
                 TokenError::Invalid => StatusCode::UNAUTHORIZED,
                 TokenError::KeysUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             };
             error(status, e)
         })?;
-        Ok((account, now))
+        Ok((person, now))
     }
 
     /// Like `caller`, but only if they may make another request this hour.
-    async fn limited_caller(&self, headers: &HeaderMap) -> Result<(String, i64), Response> {
-        let (account, now) = self.caller(headers).await?;
+    async fn limited_caller(&self, headers: &HeaderMap) -> Result<(Person, i64), Response> {
+        let (person, now) = self.caller(headers).await?;
         let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         if usage.0 != now / 3600 {
             *usage = (now / 3600, HashMap::new());
         }
-        let requests = usage.1.entry(account.clone()).or_default();
+        let requests = usage.1.entry(person.account.clone()).or_default();
         if *requests >= REQUESTS_PER_HOUR {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "try again in an hour"));
         }
         *requests += 1;
-        Ok((account, now))
+        Ok((person, now))
     }
 
     /// Runs a registry call where it can block.
@@ -201,9 +201,9 @@ impl Service {
     }
 }
 
-/// Whether a TDF's policy names nobody. Fields this doesn't know are refused, because the KAS
+/// Whether a TDF's policy names nobody else. Fields this doesn't know are refused, because the KAS
 /// ignores case and merges repeated keys.
-fn has_empty_policy(tdf: &[u8]) -> bool {
+fn names_only(person: &Person, tdf: &[u8]) -> bool {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Policy {
@@ -214,12 +214,23 @@ fn has_empty_policy(tdf: &[u8]) -> bool {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Body {
-        data_attributes: Vec<IgnoredAny>,
+        data_attributes: Vec<Attribute>,
         dissem: Vec<IgnoredAny>,
     }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Attribute {
+        attribute: String,
+    }
+    let is_own = |a: &Attribute| {
+        a.attribute.starts_with(OWNER) && person.entitlements.contains(&a.attribute)
+    };
     activity_core::tdf::policy(tdf)
         .and_then(|policy| serde_json::from_slice::<Policy>(&policy).ok())
-        .is_some_and(|p| p.body.data_attributes.is_empty() && p.body.dissem.is_empty())
+        .is_some_and(|p| {
+            let attributes = &p.body.data_attributes;
+            attributes.len() <= 1 && attributes.iter().all(is_own) && p.body.dissem.is_empty()
+        })
 }
 
 fn error(status: StatusCode, message: impl ToString) -> Response {

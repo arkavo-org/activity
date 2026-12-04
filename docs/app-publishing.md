@@ -58,6 +58,6 @@ The user published a recording or a stream.
 - **Parts:** only the core part.
 - **Record:** the CBOR map `{1: kind}`, where `kind` is `1` for a recording and `2` for a stream.
 - **Owner tag:** random bytes.
-- **TDF policy:** anyone with the entry can read it, so `dataAttributes` and `dissem` must be empty lists.
+- **TDF policy:** who may read the entry. `dataAttributes` is one `{"attribute": "…"}`: this month's `https://arkavo.net/attr/log-reader/value/owner-…` from the user's access token. `dissem` is an empty list. If the token doesn't have one yet, leave `dataAttributes` empty, but then the entry isn't private. Nothing else is accepted, because anyone with the entry can read its policy.
 
 **Don't add anything to the record.** Entries are permanent, and EU logs must not hold personal data. Titles, links and recording IDs can all be traced to a person.
