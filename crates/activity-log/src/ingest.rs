@@ -231,6 +231,7 @@ impl Service {
         let mut replies = Vec::with_capacity(batch.len());
         let mut bodies: Vec<Vec<u8>> = Vec::new();
         let mut waiting: Vec<(u64, usize)> = Vec::new();
+        let mut staged_conflicts: Vec<(u64, u64)> = Vec::new();
         let mut staged: HashMap<String, StagedLatest> = HashMap::new();
 
         for item in batch {
@@ -241,10 +242,9 @@ impl Service {
                 }
                 let expected = prev.seq + 1;
                 if item.seq != expected {
-                    replies.push((
-                        item.id,
-                        (StatusCode::CONFLICT, Json(json!({"expected": expected}))),
-                    ));
+                    // Defer conflict replies that depend on uncommitted staged entries until
+                    // `append` succeeds, so a failed batch never reports uncommitted progress.
+                    staged_conflicts.push((item.id, expected));
                     continue;
                 }
             } else {
@@ -297,9 +297,18 @@ impl Service {
                 for (id, offset) in waiting {
                     replies.push((id, index(range.start + offset as u64)));
                 }
+                for (id, expected) in staged_conflicts {
+                    replies.push((
+                        id,
+                        (StatusCode::CONFLICT, Json(json!({"expected": expected}))),
+                    ));
+                }
             }
             Err(e) => {
                 for (id, _) in waiting {
+                    replies.push((id, write_error(&e)));
+                }
+                for (id, _) in staged_conflicts {
                     replies.push((id, write_error(&e)));
                 }
             }
@@ -464,5 +473,105 @@ mod tests {
             batch.into_iter().map(|p| (p.id, index(42))).collect()
         });
         assert_eq!(ok.0, StatusCode::OK);
+    }
+
+    #[test]
+    fn failed_batch_does_not_return_speculative_conflict_for_uncommitted_entries() {
+        use activity_core::note::MlDsa87NoteSigner;
+        use ml_dsa::SigningKey;
+        use signed_note::KeyName;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        const ORIGIN: &str = "activity.arkavo.net/test";
+        const PRODUCER: &str = "kas.example.com";
+
+        let make_pending = |id: u64, seq: u64| {
+            let hex = include_str!("../../activity-core/testdata/entry-v1.hex").trim();
+            let raw: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            let vector = Entry::decode(&raw).unwrap();
+            let mut envelope = vector.envelope().unwrap();
+            envelope.producer_id = PRODUCER.into();
+            envelope.producer_seq = seq;
+            let key = SigningKey::from_seed(&[9; 32].into());
+            let entry = Entry::sign(&envelope, vector.parts, &key).unwrap();
+            let body = entry.encode();
+            Pending {
+                id,
+                producer: PRODUCER.into(),
+                seq,
+                envelope_bytes: entry.envelope_bytes,
+                body,
+            }
+        };
+
+        let dir = tempdir().unwrap();
+        let signer = MlDsa87NoteSigner::from_seed(KeyName::new(ORIGIN.into()).unwrap(), &[7; 32]);
+        let writer = LogWriter::open(dir.path(), ORIGIN, signer).unwrap();
+        let service = Service {
+            origin: ORIGIN.into(),
+            config: Config {
+                producers: HashMap::new(),
+                app_keys: dir.path().join("apps"),
+                refuse_identity: false,
+            },
+            queue: Mutex::new(QueueState {
+                next_id: 0,
+                leader_active: false,
+                pending: VecDeque::new(),
+                done: HashMap::new(),
+            }),
+            turn: Condvar::new(),
+            log: Mutex::new(Log {
+                writer,
+                latest: HashMap::new(),
+                failed: false,
+            }),
+        };
+
+        // Commit seq 0.
+        let r = service.commit_batch(vec![make_pending(0, 0)]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].1.0, StatusCode::OK);
+
+        // Force checkpoint write to fail while batching [seq 1, retry of committed seq 0].
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let replies: HashMap<u64, StatusCode> = service
+            .commit_batch(vec![make_pending(1, 1), make_pending(2, 0)])
+            .into_iter()
+            .map(|(id, (status, _))| (id, status))
+            .collect();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(replies.get(&1), Some(&StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(
+            replies.get(&2),
+            Some(&StatusCode::INTERNAL_SERVER_ERROR),
+            "retry in failed batch must not receive speculative 409"
+        );
+
+        // Seq 0 is still the latest committed entry; retry succeeds and seq 1 commits cleanly.
+        let retry = service.commit_batch(vec![make_pending(3, 0)]);
+        assert_eq!(retry[0].1.0, StatusCode::OK);
+        assert_eq!(retry[0].1.1.0, json!({"index": 0}));
+
+        // When append succeeds, a staged conflict in the same batch still reports 409.
+        let ok_batch: HashMap<u64, (StatusCode, Value)> = service
+            .commit_batch(vec![make_pending(4, 1), make_pending(5, 0)])
+            .into_iter()
+            .map(|(id, (status, Json(body)))| (id, (status, body)))
+            .collect();
+        assert_eq!(
+            ok_batch.get(&4),
+            Some(&(StatusCode::OK, json!({"index": 1})))
+        );
+        assert_eq!(
+            ok_batch.get(&5),
+            Some(&(StatusCode::CONFLICT, json!({"expected": 2})))
+        );
     }
 }
