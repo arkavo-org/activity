@@ -3,7 +3,7 @@ use crate::tiles::{
     DirTiles, bundle_path, create_dir_durably, encode_bundle, read_bundle, write_durably,
 };
 use activity_core::entry::MAX_ENTRY_LEN;
-use activity_core::note::{MlDsa87NoteSigner, open_signed_checkpoint, sign_checkpoint};
+use activity_core::note::{MlDsa87NoteSigner, sign_checkpoint};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
@@ -144,9 +144,7 @@ impl LogWriter {
     }
 
     fn checkpoint(&self) -> Result<CheckpointText, LogError> {
-        let bytes = fs::read(self.dir.join("checkpoint"))?;
-        let verifier = self.signer.verifier();
-        Ok(open_signed_checkpoint(&bytes, &self.origin, &verifier)?)
+        crate::read_checkpoint(&self.dir, &self.origin, &self.signer.verifier())
     }
 
     fn write_checkpoint(&self, size: u64, root: Hash) -> Result<(), LogError> {
@@ -186,7 +184,7 @@ impl HashReader for Hashes<'_> {
             .copied()
             .filter(|i| !known.contains_key(i))
             .collect();
-        // TileHashReader panics if asked for nothing.
+        // TileHashReader panics on an empty tree.
         if !missing.is_empty() {
             known.extend(
                 missing

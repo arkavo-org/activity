@@ -5,7 +5,7 @@ mod replay;
 mod tiles;
 mod writer;
 
-pub use replay::replay;
+pub use replay::{read_checkpoint, read_entry, replay};
 pub use tiles::DirTiles;
 pub use writer::LogWriter;
 
@@ -16,6 +16,8 @@ pub enum LogError {
     Locked,
     #[error("entry is larger than {} bytes", activity_core::entry::MAX_ENTRY_LEN)]
     EntryTooLarge,
+    #[error("the log has no entry with that index")]
+    NoSuchEntry,
     #[error("log has tiles but no checkpoint")]
     MissingCheckpoint,
     #[error("log is corrupt: {0}")]

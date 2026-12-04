@@ -17,6 +17,7 @@ tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97b
 tlog_tiles = { git = "https://github.com/arkavo-org/azul", rev = "7dd1119c6cbb97ba05b0455c14afd8072fba3935", version = "0.4.0", features = ["sha384"] }
 
 activity-core = { path = "crates/activity-core", version = "0.1.0" }
+activity-log = { path = "crates/activity-log", version = "0.1.0" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 ciborium = "0.2"

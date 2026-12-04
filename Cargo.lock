@@ -38,6 +38,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "activity-verify"
+version = "0.1.0"
+dependencies = [
+ "activity-core",
+ "activity-log",
+ "clap",
+ "signed_note",
+ "tempfile",
+ "tlog_core",
+ "tlog_tiles",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

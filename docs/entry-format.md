@@ -44,6 +44,29 @@ The owner tag is HMAC-SHA384(owner secret, `activity.arkavo.net/owner-tag/v1` fo
 
 The log stores the owner tag and both commitments but can't check them.
 
+## Producer keys
+
+Each producer has an ML-DSA-87 key. Its public half is registered with the log as a one-line verifier key:
+
+```
+<producer ID>+<key ID>+<base64(type || public key)>
+```
+
+- `type` is the byte `0xff` followed by `activity.arkavo.net/ml-dsa-87-sha384/v1`.
+- The key ID is the first 4 bytes of SHA-384(producer ID, `0x0A`, type, public key), as 8 lowercase hex digits.
+
+## Submitting
+
+Send the encoded entry as the body of `POST /v1/entries`.
+
+| Status | Meaning |
+|---|---|
+| 200 `{"index": n}` | Logged. Sending the producer's latest entry again returns the same index, so retries are safe. |
+| 400 | The entry is malformed, or is for another log |
+| 401 | Unknown producer or bad signature |
+| 409 `{"expected": n}` | Wrong sequence number |
+| 413 | Over 65,535 bytes |
+
 ## Test vector
 
 [`entry-v1.hex`](../crates/activity-core/testdata/entry-v1.hex) is a valid entry with both parts, signed with the ML-DSA-87 key derived from a seed of 32 `0x01` bytes. Its log origin is `activity.arkavo.net/test`.
