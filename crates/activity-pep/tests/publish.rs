@@ -217,7 +217,11 @@ async fn policies_can_only_name_the_caller() {
         let attributes = json!([{"attribute": attribute}]);
         json!({"uuid": "1", "body": {"dataAttributes": attributes, "dissem": []}}).to_string()
     };
+    let own = json!({"attribute": owner(ALICE)});
+    let body = json!({"dataAttributes": [own, own], "dissem": []});
     let refused = [
+        // Naming two months' pseudonyms would link them.
+        json!({"uuid": "", "body": body}).to_string(),
         policy(&owner(BOB)),
         policy(OTHER_ATTRIBUTE),
         policy("bob@example.com"),

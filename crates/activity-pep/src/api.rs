@@ -118,7 +118,7 @@ async fn publish(
         return Err(error(StatusCode::BAD_REQUEST, message));
     }
     if !entry.parts.values().all(|part| names_only(&person, part)) {
-        let message = "the policy can only have log-reader attributes from the access token";
+        let message = "the policy can only have one log-reader attribute, from the access token";
         return Err(error(StatusCode::BAD_REQUEST, message));
     }
     let hour = i64::try_from(envelope.time_bucket).unwrap_or(i64::MAX);
@@ -227,7 +227,10 @@ fn names_only(person: &Person, tdf: &[u8]) -> bool {
     };
     activity_core::tdf::policy(tdf)
         .and_then(|policy| serde_json::from_slice::<Policy>(&policy).ok())
-        .is_some_and(|p| p.body.data_attributes.iter().all(is_own) && p.body.dissem.is_empty())
+        .is_some_and(|p| {
+            let attributes = &p.body.data_attributes;
+            attributes.len() <= 1 && attributes.iter().all(is_own) && p.body.dissem.is_empty()
+        })
 }
 
 fn error(status: StatusCode, message: impl ToString) -> Response {
