@@ -2,3 +2,5 @@
 /docs/superpowers/plans/
 /log/
 *.seed
+/accounts.db*
+/producers/

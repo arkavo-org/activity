@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use signed_note::NoteVerifier;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -35,6 +36,9 @@ impl Registry {
     /// Returns an error if the database or folder can't be opened or created.
     pub fn open(db: &Path, app_keys: &Path) -> Result<Self, RegistryError> {
         fs::create_dir_all(app_keys)?;
+        // Only this user may read the links.
+        let mut options = File::options();
+        options.create(true).append(true).mode(0o600).open(db)?;
         let db = Connection::open(db)?;
         // Deleted links must not stay readable in the file.
         db.pragma_update(None, "secure_delete", true)?;
@@ -142,6 +146,7 @@ mod tests {
     use super::*;
     use activity_core::note::MlDsa87NoteSigner;
     use signed_note::KeyName;
+    use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use tempfile::{TempDir, tempdir};
 
@@ -211,6 +216,8 @@ mod tests {
         };
         registry.register(account, &key(APP, 1), DEC4).unwrap();
         assert!(stored());
+        let mode = fs::metadata(dir.path().join("db")).unwrap().mode();
+        assert_eq!(mode & 0o077, 0, "others can read the links");
         registry.forget(account).unwrap();
         assert!(!stored());
         assert!(!registry.may_publish(account, APP, DEC4, DEC4).unwrap());

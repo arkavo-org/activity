@@ -16,16 +16,31 @@ First client: Arkavo Creator activity widget.
 (umask 077; openssl rand 32 > log.seed)   # the log's private key; keep it secret
 mkdir producers                           # one .vkey file per producer
 cargo run --bin activity-logd -- \
-  --dir log --origin activity.arkavo.net/log1 --seed-file log.seed --producers producers
+  --dir log --origin activity.arkavo.net/test --seed-file log.seed --producers producers
 ```
 
 It listens on `127.0.0.1:8600` and has no TLS, so put it behind a proxy that does. At startup it prints the log's verifier key.
+
+On EU logs, add `--refuse-identity` so that entries can't say who did something.
+
+## Let apps publish
+
+`activity-pepd` lets apps register keys and [publish their own activity](docs/app-publishing.md). It runs on the same machine as the log, and only works with logs whose origin ends in `/test`.
+
+```sh
+cargo run --bin activity-pepd -- \
+  --db accounts.db --producers producers --origin activity.arkavo.net/test
+```
+
+`accounts.db` links accounts to their keys. It's personal data: keep it private, and make sure backups honour deletions too. The service listens on `127.0.0.1:8601` and has no TLS.
+
+Nothing but the publishing service and the KASes should be able to reach `activity-logd`.
 
 ## Verify the log
 
 ```sh
 cargo run --bin activity-verify -- log \
-  --dir log --origin activity.arkavo.net/log1 --vkey '<log key>'
+  --dir log --origin activity.arkavo.net/test --vkey '<log key>'
 ```
 
 `inclusion --index <n>` checks one entry. `consistency --old <checkpoint file>` checks that nothing covered by an older checkpoint was changed or removed.
