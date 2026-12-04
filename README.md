@@ -36,6 +36,14 @@ cargo run --bin activity-pepd -- \
 
 Nothing but the publishing service and the KASes should be able to reach `activity-logd`.
 
+## Try the use cases
+
+```sh
+cargo run -p activity-poc
+```
+
+This runs app publishing, streaming, FINRA records, EU evidence, C2PA capture, tampering and erasure end to end on your machine. The log, publishing service, signatures and encryption are real. Sign-in, the authorization rules and the KAS are stand-ins.
+
 ## Verify the log
 
 ```sh
