@@ -75,6 +75,8 @@ Each producer has an ML-DSA-87 key. A producer ID never gets a new key: to chang
 
 ## Submitting
 
+Apps [publish through another service](app-publishing.md).
+
 Send the entry's raw bytes as the body of `POST /v1/entries`.
 
 | Status | Meaning |

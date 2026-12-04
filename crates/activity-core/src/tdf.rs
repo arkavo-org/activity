@@ -7,6 +7,8 @@ use ciborium::Value;
 use sha2::{Digest, Sha384};
 
 const SELF_DESCRIBED_CBOR: u64 = 55799;
+/// Where the policy is in the document.
+const POLICY: [u64; 3] = [4, 1, 5];
 
 /// SHA-384 hashes of a TDF-CBOR document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,12 +27,8 @@ pub struct TdfDigests {
 ///
 /// Returns an error for anything else, including unencrypted payloads.
 pub fn digests(tdf: &[u8]) -> Result<TdfDigests, EntryError> {
-    let mut root: Value =
-        ciborium::from_reader(tdf).map_err(|_| EntryError::Malformed("TDF-CBOR part"))?;
-    if let Value::Tag(SELF_DESCRIBED_CBOR, inner) = root {
-        root = *inner;
-    }
-    let policy = get(&root, &[4, 1, 5]).and_then(Value::as_bytes);
+    let root = parse(tdf).ok_or(EntryError::Malformed("TDF-CBOR part"))?;
+    let policy = get(&root, &POLICY).and_then(Value::as_bytes);
     let payload = get(&root, &[5]);
     let field = |key| payload.and_then(|p| get(p, &[key]));
     let ciphertext = field(6).and_then(Value::as_bytes);
@@ -47,6 +45,19 @@ pub fn digests(tdf: &[u8]) -> Result<TdfDigests, EntryError> {
             })
         }
         _ => Err(EntryError::Malformed("TDF-CBOR part")),
+    }
+}
+
+/// Returns the policy of a TDF-CBOR document, which anyone can read.
+#[must_use]
+pub fn policy(tdf: &[u8]) -> Option<Vec<u8>> {
+    get(&parse(tdf)?, &POLICY)?.as_bytes().cloned()
+}
+
+fn parse(tdf: &[u8]) -> Option<Value> {
+    match ciborium::from_reader(tdf).ok()? {
+        Value::Tag(SELF_DESCRIBED_CBOR, inner) => Some(*inner),
+        root => Some(root),
     }
 }
 
