@@ -10,7 +10,7 @@ use activity_log::{LogWriter, ingest, replay};
 use activity_pep::{api, registry::Registry, token::TokenVerifier};
 use axum::{Router, body::Body, http::Request};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use common::{AUDIENCE, ISSUER, KeyServer, claims, mint};
+use common::{ALICE, AUDIENCE, BOB, ISSUER, KeyServer, claims, mint};
 use ml_dsa::SigningKey;
 use serde_json::{Value, json};
 use signed_note::KeyName;
@@ -133,16 +133,32 @@ fn entry(seq: u64, change: impl FnOnce(&mut Envelope)) -> Vec<u8> {
     Entry::sign(&envelope, vector.parts, &key).unwrap().encode()
 }
 
+/// An entry that's valid apart from its core part's policy.
+fn entry_with_policy(old: &str, new: &str) -> Vec<u8> {
+    let mut entry = Entry::decode(&entry(0, |_| ())).unwrap();
+    let mut envelope = entry.envelope().unwrap();
+    let part = entry.parts.get_mut(&PartKind::Core).unwrap();
+    let at = part.windows(old.len()).position(|w| w == old.as_bytes());
+    let at = at.unwrap();
+    part[at..at + old.len()].copy_from_slice(new.as_bytes());
+    let digests = activity_core::tdf::digests(part).unwrap();
+    let part_ref = envelope.parts.get_mut(&PartKind::Core).unwrap();
+    part_ref.tdf_hash = digests.tdf;
+    part_ref.policy_hash = digests.policy;
+    let key = SigningKey::from_seed(&[3; 32].into());
+    Entry::sign(&envelope, entry.parts, &key).unwrap().encode()
+}
+
 #[tokio::test]
 async fn app_registers_and_publishes() {
     let s = Services::start().await;
-    assert_eq!(s.register("alice").await, (200, json!({"producer": APP})));
+    assert_eq!(s.register(ALICE).await, (200, json!({"producer": APP})));
     let first = entry(0, |_| ());
     for _ in 0..2 {
-        let result = s.publish("alice", first.clone()).await;
+        let result = s.publish(ALICE, first.clone()).await;
         assert_eq!(result, (200, json!({"index": 0})));
     }
-    let result = s.publish("alice", entry(5, |_| ())).await;
+    let result = s.publish(ALICE, entry(5, |_| ())).await;
     assert_eq!(result, (409, json!({"expected": 1})));
 
     let mut logged = vec![];
@@ -157,13 +173,13 @@ async fn app_registers_and_publishes() {
 #[tokio::test]
 async fn refuses_what_apps_may_not_publish() {
     let s = Services::start().await;
-    assert_eq!(s.register_with_proof_for("bob", "alice").await.0, 400);
-    assert_eq!(s.register("alice").await.0, 200);
-    assert_eq!(s.register("bob").await.0, 409);
+    assert_eq!(s.register_with_proof_for(BOB, ALICE).await.0, 400);
+    assert_eq!(s.register(ALICE).await.0, 200);
+    assert_eq!(s.register(BOB).await.0, 409);
     let no_token = Request::post("/v1/activity").body(Body::empty()).unwrap();
     assert_eq!(s.call(no_token).await.0, 401);
-    assert_eq!(s.publish("bob", entry(0, |_| ())).await.0, 403);
-    assert_eq!(s.publish("alice", b"junk".to_vec()).await.0, 400);
+    assert_eq!(s.publish(BOB, entry(0, |_| ())).await.0, 403);
+    assert_eq!(s.publish(ALICE, b"junk".to_vec()).await.0, 400);
     let cases: [(&str, Change); 4] = [
         ("profile", |e| e.profile_id = "finra-records".into()),
         ("origin", |e| {
@@ -176,38 +192,64 @@ async fn refuses_what_apps_may_not_publish() {
         }),
     ];
     for (name, change) in cases {
-        assert_eq!(s.publish("alice", entry(0, change)).await.0, 400, "{name}");
+        assert_eq!(s.publish(ALICE, entry(0, change)).await.0, 400, "{name}");
     }
+}
+
+#[tokio::test]
+async fn refuses_readable_policy_attributes() {
+    let s = Services::start().await;
+    assert_eq!(s.register(ALICE).await.0, 200);
+    let policy = r#"{"uuid":"1","body":{"dataAttributes":[],"dissem":[]}}"#;
+    // Each has the same length as `policy`, so that the document stays valid.
+    let refused = [
+        r#"{"uuid":"","body":{"dataAttributes":[1],"dissem":[]}}"#,
+        r#"{"uuid":"","body":{"dataAttributes":[],"dissem":[1]}}"#,
+        // The KAS ignores case and merges repeated keys.
+        r#"{"uuid":"1","body":{"DataAttributes":[],"dissem":[]}}"#,
+        r#"{"body":{"dissem":[1]},"body":{},"uuid":"1234567890"}"#,
+        r#"["uuid","1","body",["dataAttributes",[],"dissem",[]]]"#,
+    ];
+    for changed in refused {
+        assert_eq!(changed.len(), policy.len(), "{changed}");
+        let entry = entry_with_policy(policy, changed);
+        assert_eq!(s.publish(ALICE, entry).await.0, 400, "{changed}");
+    }
+    let entry = entry_with_policy(policy, policy);
+    assert_eq!(s.publish(ALICE, entry).await.0, 200);
 }
 
 #[tokio::test]
 async fn forgotten_keys_stop_working() {
     let s = Services::start().await;
-    assert_eq!(s.register("alice").await.0, 200);
-    let result = s.send("DELETE /v1/producers", "alice", vec![]).await;
+    assert_eq!(s.register(ALICE).await.0, 200);
+    let result = s.send("DELETE /v1/producers", ALICE, vec![]).await;
     assert_eq!(result.0, 204);
-    assert_eq!(s.publish("alice", entry(0, |_| ())).await.0, 403);
+    assert_eq!(s.publish(ALICE, entry(0, |_| ())).await.0, 403);
 }
 
 #[tokio::test]
 async fn limits_requests_per_hour() {
     let s = Services::start().await;
     for _ in 0..100 {
-        assert_eq!(s.publish("alice", vec![]).await.0, 400);
+        assert_eq!(s.publish(ALICE, vec![]).await.0, 400);
     }
-    assert_eq!(s.publish("alice", vec![]).await.0, 429);
-    assert_eq!(s.publish("bob", vec![]).await.0, 400);
+    assert_eq!(s.publish(ALICE, vec![]).await.0, 429);
+    assert_eq!(s.publish(BOB, vec![]).await.0, 400);
+    // Otherwise a thief could use up the limit to stop the owner unlinking a lost device.
+    let result = s.send("DELETE /v1/producers", ALICE, vec![]).await;
+    assert_eq!(result.0, 204);
 }
 
 #[tokio::test]
 async fn says_when_the_log_is_unreachable() {
     let s = Services::start().await;
-    assert_eq!(s.register("alice").await.0, 200);
+    assert_eq!(s.register(ALICE).await.0, 200);
     s.log.abort();
     while !s.log.is_finished() {
         tokio::task::yield_now().await;
     }
-    assert_eq!(s.publish("alice", entry(0, |_| ())).await.0, 502);
+    assert_eq!(s.publish(ALICE, entry(0, |_| ())).await.0, 502);
 }
 
 #[tokio::test]

@@ -35,6 +35,8 @@ Save each entry before sending it. After a 500, a 502, a timeout or a lost conne
 
 `DELETE /v1/producers` deletes every link between the user's account and their keys, on all devices. The other devices then register new keys.
 
+**This doesn't sign the lost device out.** Until its sign-in ends, it can register a new key and publish again.
+
 ## Answers
 
 | Status | Meaning |
@@ -45,7 +47,7 @@ Save each entry before sending it. After a 500, a 502, a timeout or a lost conne
 | 401 | The access token or the entry's signature is invalid |
 | 403 | The key isn't registered to this user, or doesn't cover the entry's time |
 | 409 | Registering: the producer ID is taken. Publishing: wrong sequence number, with the right one as `{"expected": n}`. |
-| 429 | More than 100 requests from this account in an hour |
+| 429 | More than 100 requests from this account in an hour. Deleting links doesn't count. |
 | 502 | The log can't be reached |
 | 503 | The access token can't be checked right now |
 
@@ -56,5 +58,6 @@ The user published a recording or a stream.
 - **Parts:** only the core part.
 - **Record:** the CBOR map `{1: kind}`, where `kind` is `1` for a recording and `2` for a stream.
 - **Owner tag:** random bytes.
+- **TDF policy:** anyone with the entry can read it, so `dataAttributes` and `dissem` must be empty lists.
 
 **Don't add anything to the record.** Entries are permanent, and EU logs must not hold personal data. Titles, links and recording IDs can all be traced to a person.

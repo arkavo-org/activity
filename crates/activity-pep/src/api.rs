@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use signed_note::NoteVerifier;
 use std::collections::HashMap;
@@ -69,7 +70,7 @@ async fn register(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let (account, now) = service.caller(&headers).await?;
+    let (account, now) = service.limited_caller(&headers).await?;
     let bad_request = |message| error(StatusCode::BAD_REQUEST, message);
     let body: Value = serde_json::from_slice(&body).map_err(|_| bad_request("malformed JSON"))?;
     let field = |name: &str| body[name].as_str().unwrap_or_default();
@@ -104,16 +105,20 @@ async fn publish(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let (account, now) = service.caller(&headers).await?;
+    let (account, now) = service.limited_caller(&headers).await?;
+    let malformed = |e| error(StatusCode::BAD_REQUEST, e);
     // The log checks the signature.
-    let envelope = Entry::decode(&body)
-        .and_then(|entry| entry.envelope())
-        .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+    let entry = Entry::decode(&body).map_err(malformed)?;
+    let envelope = entry.envelope().map_err(malformed)?;
     if envelope.log_origin != service.origin {
         return Err(error(StatusCode::BAD_REQUEST, "entry is for another log"));
     }
     if envelope.profile_id != PUBLISHED || !envelope.parts.keys().eq([&PartKind::Core]) {
         let message = format!("apps can only publish {PUBLISHED} entries with just a core part");
+        return Err(error(StatusCode::BAD_REQUEST, message));
+    }
+    if !entry.parts.values().all(|part| has_empty_policy(part)) {
+        let message = "the policy can't have attributes or dissem entries: anyone can read it";
         return Err(error(StatusCode::BAD_REQUEST, message));
     }
     let hour = i64::try_from(envelope.time_bucket).unwrap_or(i64::MAX);
@@ -134,7 +139,7 @@ async fn publish(
 }
 
 impl Service {
-    /// Returns the caller's account and the time, if they may make another request.
+    /// Returns the caller's account and the time.
     async fn caller(&self, headers: &HeaderMap) -> Result<(String, i64), Response> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_or(0, |now| now.as_secs().cast_signed());
@@ -149,7 +154,12 @@ impl Service {
             };
             error(status, e)
         })?;
+        Ok((account, now))
+    }
 
+    /// Like `caller`, but only if they may make another request this hour.
+    async fn limited_caller(&self, headers: &HeaderMap) -> Result<(String, i64), Response> {
+        let (account, now) = self.caller(headers).await?;
         let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         if usage.0 != now / 3600 {
             *usage = (now / 3600, HashMap::new());
@@ -189,6 +199,27 @@ impl Service {
         let json = [(header::CONTENT_TYPE, "application/json")];
         Ok((status, json, response.bytes().await?).into_response())
     }
+}
+
+/// Whether a TDF's policy names nobody. Fields this doesn't know are refused, because the KAS
+/// ignores case and merges repeated keys.
+fn has_empty_policy(tdf: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy {
+        #[serde(rename = "uuid")]
+        _uuid: IgnoredAny,
+        body: Body,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Body {
+        data_attributes: Vec<IgnoredAny>,
+        dissem: Vec<IgnoredAny>,
+    }
+    activity_core::tdf::policy(tdf)
+        .and_then(|policy| serde_json::from_slice::<Policy>(&policy).ok())
+        .is_some_and(|p| p.body.data_attributes.is_empty() && p.body.dissem.is_empty())
 }
 
 fn error(status: StatusCode, message: impl ToString) -> Response {

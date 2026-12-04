@@ -102,8 +102,9 @@ impl TokenVerifier {
         if !(is_issuer && for_us && live && is_person) {
             return None;
         }
+        // Service accounts have IDs like `client:<name>`.
         let account = get("arkavo_account_id".into())?.as_text()?;
-        (!account.is_empty()).then(|| account.to_owned())
+        is_uuid(account).then(|| account.to_owned())
     }
 
     async fn key(&self, kid: &[u8], now: i64) -> Result<VerifyingKey, TokenError> {
@@ -146,6 +147,12 @@ impl TokenVerifier {
         *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
         Some(())
     }
+}
+
+fn is_uuid(id: &str) -> bool {
+    let groups: Vec<&str> = id.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups.concat().bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_local(url: &str) -> bool {

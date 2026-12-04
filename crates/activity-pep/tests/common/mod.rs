@@ -12,6 +12,8 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 pub const ISSUER: &str = "https://identity.arkavo.net";
 pub const AUDIENCE: &str = "https://platform.arkavo.net";
+pub const ALICE: &str = "a11ce000-0000-4000-8000-000000000000";
+pub const BOB: &str = "b0b00000-0000-4000-8000-000000000000";
 
 pub type Claims = Vec<(Value, Value)>;
 

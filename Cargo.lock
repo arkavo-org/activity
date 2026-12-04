@@ -52,6 +52,7 @@ dependencies = [
  "p256",
  "reqwest",
  "rusqlite",
+ "serde",
  "serde_json",
  "signed_note",
  "tempfile",
