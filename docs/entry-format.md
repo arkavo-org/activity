@@ -2,7 +2,7 @@
 
 Each log entry is a producer-signed envelope plus encrypted parts. A part is a complete [TDF-CBOR](https://github.com/arkavo-org/specifications/tree/main/tdf-cbor) document, including its wrapped keys. The log hashes parts but never decrypts or changes them.
 
-Everything uses deterministic CBOR (RFC 8949 §4.2). The log rejects any other encoding of the entry or envelope. An encoded entry can be at most 65,535 bytes.
+Entries are binary: deterministic CBOR (RFC 8949 §4.2), never base64 or JSON. The log rejects any other encoding of the entry or envelope. An entry can be at most 65,535 bytes.
 
 ## Entry
 
@@ -75,7 +75,7 @@ Each producer has an ML-DSA-87 key. A producer ID never gets a new key: to chang
 
 ## Submitting
 
-Send the encoded entry as the body of `POST /v1/entries`.
+Send the entry's raw bytes as the body of `POST /v1/entries`.
 
 | Status | Meaning |
 |---|---|
