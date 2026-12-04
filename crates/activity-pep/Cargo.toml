@@ -12,16 +12,21 @@ workspace = true
 
 [dependencies]
 activity-core.workspace = true
+axum.workspace = true
 base64.workspace = true
 ciborium.workspace = true
+clap.workspace = true
 coset.workspace = true
 p256.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 signed_note.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
+activity-log.workspace = true
+ml-dsa.workspace = true
 tempfile.workspace = true
+tower.workspace = true

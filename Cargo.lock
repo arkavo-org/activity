@@ -42,17 +42,22 @@ name = "activity-pep"
 version = "0.1.0"
 dependencies = [
  "activity-core",
+ "activity-log",
  "axum",
  "base64 0.22.1",
  "ciborium",
+ "clap",
  "coset",
+ "ml-dsa",
  "p256",
  "reqwest",
  "rusqlite",
+ "serde_json",
  "signed_note",
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]
