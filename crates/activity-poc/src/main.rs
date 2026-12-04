@@ -83,7 +83,8 @@ fn cores(seen: &[Seen]) -> Vec<&[u8]> {
 #[tokio::main]
 async fn main() -> ExitCode {
     println!("Real:      log, publishing service, ML-DSA-87 signatures, ML-KEM-1024 TDFs, proofs");
-    println!("Stand-ins: sign-in, authorization rules, KAS. Sketch: read service\n");
+    println!("Stand-ins: sign-in, authorization rules, KAS. Sketch: read service");
+    println!("So checks of who can read what test the design, not the real services.\n");
     let report = Report::default();
     run(&report).await;
     match report.failed.get() {
@@ -166,6 +167,7 @@ async fn run(report: &Report) {
         "but not who made them",
         seen.iter().all(|s| s.identity.is_none()),
     );
+    println!("  todo  creators should get counts only, with small ones hidden");
     let named = kas.open_content(&eu, "streaming", &content, viewer, &alice, &alice);
     report.check(
         "no key without a log entry: the EU log refuses names, so the KAS refuses the key",
@@ -216,7 +218,10 @@ async fn run(report: &Report) {
         .await
         .unwrap();
     let seen = us.read(&kas, &firm);
-    report.check("the firm sees that the auditor looked", seen.len() == 2);
+    report.check(
+        "the firm can read an 'auditor looked' entry (written by hand here)",
+        seen.len() == 2,
+    );
 
     println!("\n4. EU evidence: a court reads what it's entitled to");
     let court = [reader("audit-eu-evidence-de-2026-12")];
@@ -300,9 +305,10 @@ async fn run(report: &Report) {
     sign_in.forget("alice");
     let after = [sign_in.owner("alice", THIS_MONTH)];
     report.check(
-        "their new token opens none of the old entries",
+        "their new pseudonym opens none of the old entries",
         eu.read(&kas, &after).is_empty(),
     );
     let intact = replay(&eu.dir, &eu.origin, &eu.key, |_, _| ());
     report.check("the log still verifies", intact.is_ok());
+    println!("  todo  the old pseudonym still links that month's entries to each other");
 }
