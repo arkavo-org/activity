@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use activity_core::{entry::Entry, note::MlDsa87NoteSigner};
+use activity_core::entry::{Entry, PartKind};
+use activity_core::note::MlDsa87NoteSigner;
 use activity_log::{LogWriter, ingest, replay};
 use axum::{Router, body::Body, http::Request};
 use ml_dsa::SigningKey;
@@ -14,28 +15,43 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "activity.arkavo.net/test";
 const PRODUCER: &str = "kas.example.com";
+const APP: &str = "app-000102030405060708090a0b0c0d0e0f";
 
 fn note_signer(name: &str, seed: u8) -> MlDsa87NoteSigner {
     MlDsa87NoteSigner::from_seed(KeyName::new(name.into()).unwrap(), &[seed; 32])
 }
 
 fn service(dir: &TempDir) -> Router {
+    service_with(dir, false)
+}
+
+fn service_with(dir: &TempDir, refuse_identity: bool) -> Router {
     let writer = LogWriter::open(dir.path(), ORIGIN, note_signer(ORIGIN, 7)).unwrap();
-    let producers = HashMap::from([(PRODUCER.to_owned(), note_signer(PRODUCER, 9).verifier())]);
-    ingest::router(writer, producers).unwrap()
+    let config = ingest::Config {
+        producers: HashMap::from([(PRODUCER.to_owned(), note_signer(PRODUCER, 9).verifier())]),
+        app_keys: dir.path().join("apps"),
+        refuse_identity,
+    };
+    ingest::router(writer, config).unwrap()
 }
 
 /// An entry based on the published test vector.
 fn signed_by(producer: &str, seed: u8, seq: u64) -> Vec<u8> {
+    build(producer, seed, seq, &[PartKind::Core, PartKind::Identity])
+}
+
+fn build(producer: &str, seed: u8, seq: u64, kinds: &[PartKind]) -> Vec<u8> {
     let hex = include_str!("../../activity-core/testdata/entry-v1.hex").trim();
     let vector: Vec<u8> = (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
-    let vector = Entry::decode(&vector).unwrap();
+    let mut vector = Entry::decode(&vector).unwrap();
     let mut envelope = vector.envelope().unwrap();
     envelope.producer_id = producer.into();
     envelope.producer_seq = seq;
+    envelope.parts.retain(|kind, _| kinds.contains(kind));
+    vector.parts.retain(|kind, _| kinds.contains(kind));
     let key = SigningKey::from_seed(&[seed; 32].into());
     Entry::sign(&envelope, vector.parts, &key).unwrap().encode()
 }
@@ -104,4 +120,31 @@ async fn rejects_unknown_producers_and_bad_input() {
     assert_eq!(post(&s, b"junk".to_vec()).await.0, 400);
     assert_eq!(post(&s, vec![0; 65_536]).await.0, 413);
     assert_eq!(check(&dir), 0);
+}
+
+#[tokio::test]
+async fn accepts_app_keys_added_while_running() {
+    let dir = tempdir().unwrap();
+    let s = service(&dir);
+    let entry = signed_by(APP, 3, 0);
+    assert_eq!(post(&s, entry.clone()).await.0, 401);
+    let keys = dir.path().join("apps");
+    let vkey = note_signer(APP, 3).verifier().to_vkey();
+    fs::create_dir(&keys).unwrap();
+    fs::write(keys.join(format!("{APP}.vkey")), &vkey).unwrap();
+    assert_eq!(post(&s, entry).await, (200, json!({"index": 0})));
+
+    // A key file only counts for the producer it names.
+    let other = APP.replace("app-00", "app-ff");
+    fs::write(keys.join(format!("{other}.vkey")), vkey).unwrap();
+    assert_eq!(post(&s, signed_by(&other, 3, 0)).await.0, 401);
+}
+
+#[tokio::test]
+async fn eu_logs_refuse_identity_parts() {
+    let dir = tempdir().unwrap();
+    let s = service_with(&dir, true);
+    assert_eq!(post(&s, signed(0)).await.0, 400);
+    let core_only = build(PRODUCER, 9, 0, &[PartKind::Core]);
+    assert_eq!(post(&s, core_only).await, (200, json!({"index": 0})));
 }

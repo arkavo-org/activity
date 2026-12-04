@@ -1,22 +1,47 @@
 //! HTTP service that accepts signed entries from registered producers.
 
 use crate::{LogError, LogWriter};
-use activity_core::entry::{Entry, EntryError, MAX_ENTRY_LEN};
+use activity_core::app;
+use activity_core::entry::{Entry, EntryError, MAX_ENTRY_LEN, PartKind};
 use activity_core::note::MlDsa87NoteVerifier;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
+use signed_note::NoteVerifier;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 type Reply = (StatusCode, Json<Value>);
 
+/// Which entries the log accepts.
+pub struct Config {
+    /// Producer IDs and their keys.
+    pub producers: HashMap<String, MlDsa87NoteVerifier>,
+    /// App producers' keys, one `<producer ID>.vkey` file each. Read for every entry.
+    pub app_keys: PathBuf,
+    /// Refuse identity parts, as EU logs must.
+    pub refuse_identity: bool,
+}
+
+impl Config {
+    fn key(&self, producer: &str) -> Option<MlDsa87NoteVerifier> {
+        if !app::is_producer_id(producer) {
+            return self.producers.get(producer).cloned();
+        }
+        let file = self.app_keys.join(format!("{producer}.vkey"));
+        let vkey = std::fs::read_to_string(file).ok()?;
+        let key = MlDsa87NoteVerifier::from_vkey(&vkey).ok()?;
+        (key.name().as_str() == producer).then_some(key)
+    }
+}
+
 struct Service {
     origin: String,
-    producers: HashMap<String, MlDsa87NoteVerifier>,
+    config: Config,
     log: Mutex<Log>,
 }
 
@@ -50,15 +75,12 @@ struct Latest {
     envelope: Vec<u8>,
 }
 
-/// Serves `POST /v1/entries`. `producers` maps producer IDs to their keys.
+/// Serves `POST /v1/entries`.
 ///
 /// # Errors
 ///
 /// Returns an error if the existing log is corrupt.
-pub fn router(
-    writer: LogWriter,
-    producers: HashMap<String, MlDsa87NoteVerifier>,
-) -> Result<Router, LogError> {
+pub fn router(writer: LogWriter, config: Config) -> Result<Router, LogError> {
     let mut latest = HashMap::new();
     let mut result = Ok(());
     writer.replay(|index, bytes| match read_numbering(index, bytes) {
@@ -70,7 +92,7 @@ pub fn router(
     result?;
     let service = Service {
         origin: writer.origin().to_owned(),
-        producers,
+        config,
         log: Mutex::new(Log {
             writer,
             latest,
@@ -111,7 +133,7 @@ impl Service {
             Ok(envelope) => envelope.producer_id,
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
-        let Some(key) = self.producers.get(&producer) else {
+        let Some(key) = self.config.key(&producer) else {
             return error(StatusCode::UNAUTHORIZED, "unknown producer");
         };
         let envelope = match entry.verify(&self.origin, key.public_key()) {
@@ -119,6 +141,10 @@ impl Service {
             Err(e @ EntryError::BadSignature) => return error(StatusCode::UNAUTHORIZED, e),
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
+        if self.config.refuse_identity && envelope.parts.contains_key(&PartKind::Identity) {
+            let message = "this log doesn't accept identity parts";
+            return error(StatusCode::BAD_REQUEST, message);
+        }
 
         let mut log = self.log.blocking_lock();
         if let Err(e) = log.recover() {
