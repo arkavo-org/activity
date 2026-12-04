@@ -1,0 +1,47 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+repository = "https://github.com/arkavo-org/activity"
+
+[workspace.dependencies]
+# SHA-384 fork of cloudflare/azul. All four crates must use the same rev.
+signed_note = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
+tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0", features = ["sha384"] }
+tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0", features = ["sha384"] }
+tlog_tiles = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0", features = ["sha384"] }
+
+activity-core = { path = "crates/activity-core", version = "0.1.0" }
+activity-log = { path = "crates/activity-log", version = "0.1.0" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+ciborium = "0.2"
+clap = { version = "4", features = ["derive"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+ml-dsa = { version = "0.1", features = ["zeroize"] }
+serde_json = "1"
+sha2 = "0.11"
+signature = "3"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
+tower = { version = "0.5", features = ["util"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+multiple_crate_versions = "allow"
+cargo_common_metadata = "allow"

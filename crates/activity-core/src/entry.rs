@@ -1,0 +1,512 @@
+//! Activity log entries: a producer-signed envelope plus encrypted TDF-CBOR parts.
+//!
+//! See `docs/entry-format.md` for the encoding.
+
+use crate::{note, tdf};
+use ciborium::Value;
+use ml_dsa::{MlDsa87, SigningKey, VerifyingKey};
+use std::collections::BTreeMap;
+
+/// Largest encoded entry. Tile entry bundles use 16-bit length prefixes.
+pub const MAX_ENTRY_LEN: usize = 65_535;
+
+const ENVELOPE_CONTEXT: &[u8] = b"activity.arkavo.net/envelope/v1";
+const VERSION: u64 = 1;
+const ACTIVITY: u64 = 1;
+
+/// Why an entry was rejected.
+#[derive(Debug, thiserror::Error)]
+pub enum EntryError {
+    #[error("malformed {0}")]
+    Malformed(&'static str),
+    #[error("entry is larger than {MAX_ENTRY_LEN} bytes")]
+    TooLarge,
+    #[error("producer signature is invalid")]
+    BadSignature,
+    #[error("entry belongs to another log")]
+    WrongOrigin,
+    #[error("{0:?} part doesn't match the envelope")]
+    PartMismatch(PartKind),
+    #[error(transparent)]
+    Signing(#[from] signature::Error),
+}
+
+/// Which part of an activity record a TDF holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PartKind {
+    /// What happened.
+    Core = 1,
+    /// Who did it.
+    Identity = 2,
+}
+
+impl PartKind {
+    fn from_value(value: &Value) -> Result<Self, EntryError> {
+        match as_u64(value)? {
+            1 => Ok(Self::Core),
+            2 => Ok(Self::Identity),
+            _ => Err(EntryError::Malformed("part kind")),
+        }
+    }
+}
+
+/// What the envelope commits to for one part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartRef {
+    pub tdf_hash: [u8; 48],
+    pub ciphertext_hash: [u8; 48],
+    pub policy_hash: [u8; 48],
+    pub plaintext_commitment: [u8; 48],
+    pub key_commitment: [u8; 48],
+}
+
+/// The readable, producer-signed description of an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    pub log_origin: String,
+    pub producer_id: String,
+    pub producer_seq: u64,
+    /// Unix seconds, rounded down to the hour.
+    pub time_bucket: u64,
+    pub profile_id: String,
+    pub owner_tag: [u8; 48],
+    pub parts: BTreeMap<PartKind, PartRef>,
+}
+
+impl Envelope {
+    fn encode(&self) -> Vec<u8> {
+        let parts = self.parts.iter().map(|(kind, part)| {
+            let hashes = [
+                part.tdf_hash,
+                part.ciphertext_hash,
+                part.policy_hash,
+                part.plaintext_commitment,
+                part.key_commitment,
+            ];
+            (kind_value(*kind), record(hashes.map(|h| h.to_vec().into())))
+        });
+        encode(&record([
+            VERSION.into(),
+            ACTIVITY.into(),
+            self.log_origin.as_str().into(),
+            self.producer_id.as_str().into(),
+            self.producer_seq.into(),
+            self.time_bucket.into(),
+            self.profile_id.as_str().into(),
+            self.owner_tag.to_vec().into(),
+            Value::Map(parts.collect()),
+        ]))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, EntryError> {
+        let [
+            version,
+            entry_type,
+            origin,
+            producer,
+            seq,
+            time,
+            profile,
+            tag,
+            parts,
+        ] = fields(decode(bytes)?)?;
+        if as_u64(&version)? != VERSION || as_u64(&entry_type)? != ACTIVITY {
+            return Err(EntryError::Malformed("entry version or type"));
+        }
+        let parts = map(parts)?
+            .into_iter()
+            .map(|(kind, part)| {
+                let [tdf, ciphertext, policy, plaintext, key] = fields(part)?;
+                let part = PartRef {
+                    tdf_hash: hash(tdf)?,
+                    ciphertext_hash: hash(ciphertext)?,
+                    policy_hash: hash(policy)?,
+                    plaintext_commitment: hash(plaintext)?,
+                    key_commitment: hash(key)?,
+                };
+                Ok((PartKind::from_value(&kind)?, part))
+            })
+            .collect::<Result<_, EntryError>>()?;
+        let envelope = Self {
+            log_origin: text(origin)?,
+            producer_id: text(producer)?,
+            producer_seq: as_u64(&seq)?,
+            time_bucket: as_u64(&time)?,
+            profile_id: text(profile)?,
+            owner_tag: hash(tag)?,
+            parts,
+        };
+        canonical(envelope.encode() == bytes, envelope)
+    }
+}
+
+/// A log entry: the signed envelope and its encrypted parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub envelope_bytes: Vec<u8>,
+    pub signature: Vec<u8>,
+    /// Complete TDF-CBOR documents.
+    pub parts: BTreeMap<PartKind, Vec<u8>>,
+}
+
+impl Entry {
+    /// Signs an envelope with the producer's key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoded entry is over [`MAX_ENTRY_LEN`] or signing fails.
+    pub fn sign(
+        envelope: &Envelope,
+        parts: BTreeMap<PartKind, Vec<u8>>,
+        key: &SigningKey<MlDsa87>,
+    ) -> Result<Self, EntryError> {
+        let envelope_bytes = envelope.encode();
+        let signature = note::sign(key, &envelope_bytes, ENVELOPE_CONTEXT)?;
+        let entry = Self {
+            envelope_bytes,
+            signature,
+            parts,
+        };
+        if entry.encode().len() > MAX_ENTRY_LEN {
+            return Err(EntryError::TooLarge);
+        }
+        Ok(entry)
+    }
+
+    /// Encodes the entry as it's stored in the log.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let parts = self
+            .parts
+            .iter()
+            .map(|(kind, part)| (kind_value(*kind), part.clone().into()));
+        encode(&Value::Array(vec![
+            self.envelope_bytes.clone().into(),
+            self.signature.clone().into(),
+            Value::Map(parts.collect()),
+        ]))
+    }
+
+    /// Decodes an entry. This doesn't check its signature or parts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes aren't the one valid encoding of an entry.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EntryError> {
+        let array = decode(bytes)?.into_array().ok();
+        let Some(Ok([envelope, signature, parts])) = array.map(<[Value; 3]>::try_from) else {
+            return Err(EntryError::Malformed("entry"));
+        };
+        let parts = map(parts)?
+            .into_iter()
+            .map(|(kind, part)| Ok((PartKind::from_value(&kind)?, bytes_of(part)?)))
+            .collect::<Result<_, EntryError>>()?;
+        let entry = Self {
+            envelope_bytes: bytes_of(envelope)?,
+            signature: bytes_of(signature)?,
+            parts,
+        };
+        canonical(entry.encode() == bytes, entry)
+    }
+
+    /// Decodes the envelope without checking its signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the envelope isn't validly encoded.
+    pub fn envelope(&self) -> Result<Envelope, EntryError> {
+        Envelope::decode(&self.envelope_bytes)
+    }
+
+    /// Checks the producer's signature, the log origin and every part.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first check that failed.
+    pub fn verify(
+        &self,
+        origin: &str,
+        key: &VerifyingKey<MlDsa87>,
+    ) -> Result<Envelope, EntryError> {
+        if !note::verify(key, &self.envelope_bytes, ENVELOPE_CONTEXT, &self.signature) {
+            return Err(EntryError::BadSignature);
+        }
+        let envelope = self.envelope()?;
+        if envelope.log_origin != origin {
+            return Err(EntryError::WrongOrigin);
+        }
+        if !envelope.time_bucket.is_multiple_of(3600) {
+            return Err(EntryError::Malformed("time bucket"));
+        }
+        for kind in [PartKind::Core, PartKind::Identity] {
+            let matches = match (envelope.parts.get(&kind), self.parts.get(&kind)) {
+                (None, None) => true,
+                (Some(expected), Some(part)) => {
+                    let actual = tdf::digests(part)?;
+                    actual.tdf == expected.tdf_hash
+                        && actual.ciphertext == expected.ciphertext_hash
+                        && actual.policy == expected.policy_hash
+                }
+                _ => false,
+            };
+            if !matches {
+                return Err(EntryError::PartMismatch(kind));
+            }
+        }
+        Ok(envelope)
+    }
+}
+
+fn encode(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Writing CBOR values to a Vec can't fail.
+    let _ = ciborium::into_writer(value, &mut out);
+    out
+}
+
+fn decode(bytes: &[u8]) -> Result<Value, EntryError> {
+    ciborium::from_reader(bytes).map_err(|_| EntryError::Malformed("CBOR"))
+}
+
+/// Accepts a decoded value only if encoding it again gave the same bytes.
+fn canonical<T>(is_canonical: bool, value: T) -> Result<T, EntryError> {
+    is_canonical
+        .then_some(value)
+        .ok_or(EntryError::Malformed("encoding: not canonical"))
+}
+
+/// A map with keys 1, 2, 3, …
+fn record<const N: usize>(values: [Value; N]) -> Value {
+    Value::Map((1u64..).map(Value::from).zip(values).collect())
+}
+
+/// The inverse of [`record`].
+fn fields<const N: usize>(value: Value) -> Result<[Value; N], EntryError> {
+    let values: Vec<Value> = map(value)?.into_iter().map(|(_, v)| v).collect();
+    values
+        .try_into()
+        .map_err(|_| EntryError::Malformed("number of fields"))
+}
+
+fn kind_value(kind: PartKind) -> Value {
+    (kind as u64).into()
+}
+
+fn map(value: Value) -> Result<Vec<(Value, Value)>, EntryError> {
+    value.into_map().map_err(|_| EntryError::Malformed("map"))
+}
+
+fn bytes_of(value: Value) -> Result<Vec<u8>, EntryError> {
+    value
+        .into_bytes()
+        .map_err(|_| EntryError::Malformed("byte string"))
+}
+
+fn hash(value: Value) -> Result<[u8; 48], EntryError> {
+    bytes_of(value)?
+        .try_into()
+        .map_err(|_| EntryError::Malformed("hash length"))
+}
+
+fn text(value: Value) -> Result<String, EntryError> {
+    value.into_text().map_err(|_| EntryError::Malformed("text"))
+}
+
+fn as_u64(value: &Value) -> Result<u64, EntryError> {
+    value
+        .as_integer()
+        .and_then(|i| u64::try_from(i).ok())
+        .ok_or(EntryError::Malformed("unsigned integer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tdf;
+    use ciborium::Value;
+    use ml_dsa::{Keypair, MlDsa87, SigningKey, VerifyingKey};
+    use std::collections::BTreeMap;
+
+    const ORIGIN: &str = "activity.arkavo.net/test";
+
+    fn signing_key() -> SigningKey<MlDsa87> {
+        SigningKey::from_seed(&[1; 32].into())
+    }
+
+    fn key() -> VerifyingKey<MlDsa87> {
+        signing_key().verifying_key()
+    }
+
+    fn map(fields: Vec<(u64, Value)>) -> Value {
+        Value::Map(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+
+    /// A TDF-CBOR document laid out like the example in draft-00 §6.1.
+    fn tdf_value(len: usize, is_encrypted: bool) -> Value {
+        let key_access = map(vec![
+            (1, 0.into()),
+            (2, "https://kas.example.com/api/kas".into()),
+            (3, 0.into()),
+            (4, vec![0x33; 60].into()),
+            (5, map(vec![(1, 1.into()), (2, vec![0x30; 48].into())])),
+        ]);
+        let encryption = map(vec![
+            (1, 0.into()),
+            (2, Value::Array(vec![key_access])),
+            (3, map(vec![(1, 0.into()), (2, vec![0; 12].into())])),
+            (
+                4,
+                map(vec![
+                    (1, map(vec![(1, 1.into()), (2, vec![0x66; 48].into())])),
+                    (2, 3.into()),
+                ]),
+            ),
+            (
+                5,
+                br#"{"uuid":"1","body":{"dataAttributes":[],"dissem":[]}}"#
+                    .to_vec()
+                    .into(),
+            ),
+        ]);
+        let payload = map(vec![
+            (1, 0.into()),
+            (2, 0.into()),
+            (4, is_encrypted.into()),
+            (6, vec![0x9c; len].into()),
+        ]);
+        map(vec![
+            (1, "cbor".into()),
+            (2, Value::Array(vec![1.into(), 0.into(), 0.into()])),
+            (4, map(vec![(1, encryption)])),
+            (5, payload),
+        ])
+    }
+
+    fn to_bytes(value: &Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(value, &mut out).unwrap();
+        out
+    }
+
+    fn try_entry(core: usize, identity: usize) -> Result<Entry, EntryError> {
+        let parts = BTreeMap::from([
+            (PartKind::Core, to_bytes(&tdf_value(core, true))),
+            (PartKind::Identity, to_bytes(&tdf_value(identity, true))),
+        ]);
+        let refs = parts
+            .iter()
+            .map(|(kind, part)| {
+                let d = tdf::digests(part).unwrap();
+                let part_ref = PartRef {
+                    tdf_hash: d.tdf,
+                    ciphertext_hash: d.ciphertext,
+                    policy_hash: d.policy,
+                    plaintext_commitment: [2; 48],
+                    key_commitment: [3; 48],
+                };
+                (*kind, part_ref)
+            })
+            .collect();
+        let envelope = Envelope {
+            log_origin: ORIGIN.into(),
+            producer_id: "kas.example.com".into(),
+            producer_seq: 0,
+            time_bucket: 1_796_400_000,
+            profile_id: "streaming".into(),
+            owner_tag: [4; 48],
+            parts: refs,
+        };
+        Entry::sign(&envelope, parts, &signing_key())
+    }
+
+    fn entry(core: usize, identity: usize) -> Entry {
+        try_entry(core, identity).unwrap()
+    }
+
+    #[test]
+    fn round_trips_and_verifies() {
+        let e = entry(1000, 1000);
+        let d = Entry::decode(&e.encode()).unwrap();
+        assert_eq!(d.verify(ORIGIN, &key()).unwrap().producer_seq, 0);
+        assert!(d.verify("other.example", &key()).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_signature() {
+        let mut e = entry(10, 10);
+        e.signature[0] ^= 1;
+        assert!(matches!(
+            e.verify(ORIGIN, &key()),
+            Err(EntryError::BadSignature)
+        ));
+    }
+
+    #[test]
+    fn rejects_altered_part_missing_part_and_unencrypted_tdf() {
+        let mut e = entry(1000, 1000);
+        *e.parts
+            .get_mut(&PartKind::Core)
+            .unwrap()
+            .last_mut()
+            .unwrap() ^= 1;
+        assert!(matches!(
+            e.verify(ORIGIN, &key()),
+            Err(EntryError::PartMismatch(PartKind::Core))
+        ));
+        let mut e = entry(1000, 1000);
+        e.parts.remove(&PartKind::Identity);
+        assert!(matches!(
+            e.verify(ORIGIN, &key()),
+            Err(EntryError::PartMismatch(PartKind::Identity))
+        ));
+        assert!(tdf::digests(&to_bytes(&tdf_value(10, false))).is_err());
+    }
+
+    #[test]
+    fn accepts_self_described_tdf() {
+        let tagged = Value::Tag(55799, Box::new(tdf_value(10, true)));
+        let plain = tdf::digests(&to_bytes(&tdf_value(10, true))).unwrap();
+        let digests = tdf::digests(&to_bytes(&tagged)).unwrap();
+        assert_eq!(digests.ciphertext, plain.ciphertext);
+        assert_ne!(digests.tdf, plain.tdf);
+    }
+
+    #[test]
+    fn rejects_tdf_with_duplicate_keys() {
+        // Readers could disagree about which policy or payload applies.
+        let mut fields = tdf_value(10, true).into_map().unwrap();
+        fields.push(fields[3].clone());
+        assert!(tdf::digests(&to_bytes(&Value::Map(fields))).is_err());
+    }
+
+    #[test]
+    fn rejects_non_canonical_bytes() {
+        let mut trailing = entry(10, 10).encode();
+        trailing.push(0);
+        assert!(Entry::decode(&trailing).is_err());
+        // Array header 0x83 rewritten in the longer form 0x98 0x03.
+        let long = [&[0x98, 0x03][..], &entry(10, 10).encode()[1..]].concat();
+        assert!(Entry::decode(&long).is_err());
+    }
+
+    #[test]
+    fn rejects_entries_over_the_size_limit() {
+        entry(30_000, 20_000).verify(ORIGIN, &key()).unwrap();
+        assert!(matches!(
+            try_entry(60_000, 3_000),
+            Err(EntryError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn matches_published_vector() {
+        let hex = include_str!("../testdata/entry-v1.hex").trim();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let e = Entry::decode(&bytes).unwrap();
+        assert_eq!(e.encode(), bytes);
+        e.verify(ORIGIN, &key()).unwrap();
+    }
+}

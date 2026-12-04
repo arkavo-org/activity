@@ -1,0 +1,28 @@
+[package]
+name = "activity-log"
+description = "Single-writer activity log on disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+activity-core.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+signed_note.workspace = true
+thiserror.workspace = true
+tlog_checkpoint.workspace = true
+tlog_core.workspace = true
+tlog_tiles.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+ml-dsa.workspace = true
+tempfile.workspace = true
+tower.workspace = true
