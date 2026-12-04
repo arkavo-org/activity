@@ -3,7 +3,7 @@ name = "activity-pep"
 description = "Lets apps publish activity to the log"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.91" # for the opentdf crates in the tests
 publish.workspace = true
 repository.workspace = true
 
@@ -31,7 +31,6 @@ activity-log.workspace = true
 getrandom.workspace = true
 hmac = "0.13"
 ml-dsa.workspace = true
-# The opentdf crates need Rust 1.91.
 opentdf = { version = "0.25", features = ["cbor"] }
 opentdf-crypto = { version = "0.25", default-features = false, features = ["mlkem"] }
 opentdf-kas = { version = "0.25", default-features = false, features = ["mlkem"] }
