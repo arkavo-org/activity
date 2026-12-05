@@ -129,6 +129,10 @@ mod tests {
             policy(&["a", ""]),
             policy(&["a", &long]),
             policy(&["a"; 21]), // the platform's limit is 20
+            a.replace(r#""uuid":"1""#, r#""uuid":{"pii":"alice@example.com"}"#),
+            a.replace(r#""uuid":"1""#, r#""uuid":"alice@example.com""#),
+            a.replace(r#""uuid":"1""#, r#""uuid":"""#),
+            a.replace(r#""uuid":"1""#, &format!(r#""uuid":"{}""#, "a".repeat(37))),
         ];
         for (i, policy) in (0..).zip(&unreadable) {
             index.add(i, &entry(&[policy]));

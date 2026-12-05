@@ -44,6 +44,33 @@ async fn asks_nothing_when_there_are_no_parts() {
 }
 
 #[tokio::test]
+async fn asks_nothing_when_there_are_no_pseudonyms() {
+    let server = DecisionServer::start().await;
+    let parts = [list(&["https://a"]), list(&["https://b"])];
+    let allowed = server.decisions().may_read(&[], &parts).await;
+    assert_eq!(allowed.unwrap(), [false, false]);
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn handles_trailing_slashes_on_urls() {
+    use activity_pep::decisions::{Decisions, DecisionsConfig};
+
+    let server = DecisionServer::start().await;
+    let decisions = Decisions::new(DecisionsConfig {
+        url: format!("{}/", server.url),
+        issuer: format!("{}/", server.url),
+        client_id: "activity".into(),
+        client_secret: "secret".into(),
+    })
+    .unwrap();
+    let allowed = decisions
+        .may_read(&list(&["https://a"]), &[list(&["https://a"])])
+        .await;
+    assert_eq!(allowed.unwrap(), [true]);
+}
+
+#[tokio::test]
 async fn refuses_when_unsure() {
     let server = DecisionServer::start().await;
     let decisions = server.decisions();

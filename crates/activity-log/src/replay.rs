@@ -108,10 +108,13 @@ pub fn replay(
     let mut tiles: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     let check_tile = |level, n, hashes: &[u8]| {
         let width = (hashes.len() / HASH_SIZE) as u32;
-        if read_hash_tile(dir, level, n, width)? == hashes {
-            Ok(())
-        } else {
-            Err(LogError::Corrupt("hash tile"))
+        match read_hash_tile(dir, level, n, width) {
+            Ok(data) if data == hashes => Ok(()),
+            Ok(_) => Err(LogError::Corrupt("hash tile")),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Err(LogError::Corrupt("hash tile"))
+            }
+            Err(e) => Err(e.into()),
         }
     };
 

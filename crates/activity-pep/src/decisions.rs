@@ -54,12 +54,15 @@ impl Decisions {
         pseudonyms: &[String],
         parts: &[Vec<String>],
     ) -> Result<Vec<bool>, Unavailable> {
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if pseudonyms.is_empty() {
+            return Ok(vec![false; parts.len()]);
+        }
         let mut distinct: Vec<&Vec<String>> = parts.iter().collect();
         distinct.sort_unstable();
         distinct.dedup();
-        if distinct.is_empty() {
-            return Ok(Vec::new());
-        }
         let resource = |(id, readers): (usize, &&Vec<String>)| {
             let properties = json!({"attribute_value_fqns": readers});
             json!({"resource": {
@@ -84,16 +87,24 @@ impl Decisions {
     }
 
     async fn evaluate(&self, request: &Value) -> Option<Vec<bool>> {
-        let url = format!("{}/access/v1/evaluations", self.config.url);
+        let url = format!(
+            "{}/access/v1/evaluations",
+            self.config.url.trim_end_matches('/')
+        );
+        let used_token = self.token().await?;
         let request = self
             .platform
             .post(url)
-            .bearer_auth(self.token().await?)
+            .bearer_auth(&used_token)
             .header(header::CONTENT_TYPE, "application/json")
             .body(request.to_string());
         let Some(answer) = send(request).await else {
-            // The token may have stopped working.
-            *self.token.lock().await = None;
+            // The token may have stopped working; only clear it if another request hasn't already
+            // refreshed it.
+            let mut cached = self.token.lock().await;
+            if cached.as_ref().is_some_and(|(t, _)| t == &used_token) {
+                *cached = None;
+            }
             return None;
         };
         // The gateway also answers `false` when there was no decision, but then it adds an error.
@@ -123,7 +134,7 @@ impl Decisions {
         } = &self.config;
         let request = self
             .identity
-            .post(format!("{issuer}/oauth/token"))
+            .post(format!("{}/oauth/token", issuer.trim_end_matches('/')))
             .basic_auth(client_id, Some(client_secret))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body("grant_type=client_credentials");

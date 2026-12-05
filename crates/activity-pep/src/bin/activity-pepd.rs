@@ -44,7 +44,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
-    let keys_url = format!("{}/.well-known/cose-keys", args.issuer);
+    let keys_url = format!(
+        "{}/.well-known/cose-keys",
+        args.issuer.trim_end_matches('/')
+    );
     let tokens = TokenVerifier::new(keys_url, args.issuer, args.audience)?;
     let registry = Registry::open(&args.db, &args.producers.join("apps"))?;
     let router = api::router(tokens, registry, &args.origin, &args.log_url)?;

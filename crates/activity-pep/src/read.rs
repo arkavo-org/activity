@@ -11,7 +11,7 @@ use activity_core::note::MlDsa87NoteVerifier;
 use activity_core::verify::verify_inclusion;
 use activity_log::{Checkpoint, DirTiles, Follower, LogError, read_entry};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -155,9 +155,11 @@ struct PageQuery {
 async fn activity(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
-    Query(query): Query<PageQuery>,
+    uri: Uri,
 ) -> Result<Json<Value>, Response> {
     let (person, _) = service.callers.limited_caller(&headers).await?;
+    let Query(query) = Query::<PageQuery>::try_from_uri(&uri)
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid query parameters"))?;
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         let message = format!("limit must be from 1 to {MAX_LIMIT}");
@@ -165,13 +167,16 @@ async fn activity(
     }
     let mut pseudonyms = person.entitlements;
     pseudonyms.retain(|e| e.starts_with(OWNER));
+    pseudonyms.sort_unstable();
+    pseudonyms.dedup();
     let before = query.before.unwrap_or(u64::MAX);
     let readers = pseudonyms.clone();
     let mut page = service
         .with_log(move |log| log.page(&readers, before, limit))
         .await?;
 
-    // Parts that don't list the caller stay hidden.
+    // Parts that don't list the caller stay hidden. Ask once per pseudonym so entries from
+    // different months never link the caller's pseudonyms together in authorization logs.
     let mut parts: Vec<(u64, PartKind, Vec<String>)> = Vec::new();
     for (index, entry, _) in &page.entries {
         for (kind, part) in &entry.parts {
@@ -181,17 +186,32 @@ async fn activity(
             }
         }
     }
-    let readers: Vec<_> = parts.iter().map(|(.., readers)| readers.clone()).collect();
-    // Sending the rest would link the caller's months together in the authorization service's logs.
-    pseudonyms.retain(|p| readers.iter().any(|r| r.contains(p)));
-    let allowed = service.decisions.may_read(&pseudonyms, &readers).await;
-    let allowed = allowed.map_err(|e: Unavailable| error(StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let allowed: Vec<_> = parts
-        .iter()
-        .zip(allowed)
-        .filter(|(_, allowed)| *allowed)
-        .map(|((index, kind, _), _)| (*index, *kind))
-        .collect();
+    let mut allowed: Vec<(u64, PartKind)> = Vec::new();
+    for pseudonym in &pseudonyms {
+        let matching: Vec<_> = parts
+            .iter()
+            .filter(|(index, kind, readers)| {
+                !allowed.contains(&(*index, *kind)) && readers.contains(pseudonym)
+            })
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let group_readers: Vec<_> = matching
+            .iter()
+            .map(|(.., readers)| readers.clone())
+            .collect();
+        let decisions = service
+            .decisions
+            .may_read(std::slice::from_ref(pseudonym), &group_readers)
+            .await
+            .map_err(|e: Unavailable| error(StatusCode::SERVICE_UNAVAILABLE, e))?;
+        for ((index, kind, _), is_allowed) in matching.into_iter().zip(decisions) {
+            if is_allowed {
+                allowed.push((*index, *kind));
+            }
+        }
+    }
 
     for (index, entry, _) in &mut page.entries {
         entry
@@ -225,9 +245,11 @@ struct ConsistencyQuery {
 async fn consistency(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
-    Query(ConsistencyQuery { from }): Query<ConsistencyQuery>,
+    uri: Uri,
 ) -> Result<Json<Value>, Response> {
     service.callers.limited_caller(&headers).await?;
+    let Query(ConsistencyQuery { from }) = Query::<ConsistencyQuery>::try_from_uri(&uri)
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid query parameters"))?;
     let checkpoint = service.log.checkpoint();
     if from > checkpoint.text.size() {
         let message = "the log has fewer entries than that";

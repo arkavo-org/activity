@@ -84,8 +84,11 @@ impl TokenVerifier {
         self.read_person(payload, now).ok_or(TokenError::Invalid)
     }
 
-    fn read_person(&self, payload: &[u8], now: i64) -> Option<Person> {
-        let claims: Value = ciborium::from_reader(payload).ok()?;
+    fn read_person(&self, mut payload: &[u8], now: i64) -> Option<Person> {
+        let claims: Value = ciborium::from_reader(&mut payload).ok()?;
+        if !payload.is_empty() {
+            return None;
+        }
         let claims = claims.as_map()?;
         let repeats = |i: usize| claims[..i].iter().any(|(k, _)| *k == claims[i].0);
         if (0..claims.len()).any(repeats) {
@@ -195,7 +198,7 @@ fn decode(token: &str) -> Option<CoseSign1> {
     let header = &sign1.protected.header;
     let is_es256 = header.alg == Some(Algorithm::Assigned(iana::Algorithm::ES256));
     let is_plain = header.crit.is_empty() && header.content_type.is_none();
-    (is_es256 && is_plain).then_some(sign1)
+    (is_es256 && is_plain && !header.key_id.is_empty()).then_some(sign1)
 }
 
 /// Reads a P-256 public key and its ID.
@@ -205,11 +208,19 @@ fn read_key(value: Value) -> Option<(Vec<u8>, VerifyingKey)> {
         let label = Label::Int(name.to_i64());
         key.params.iter().find(|(l, _)| *l == label).map(|(_, v)| v)
     };
+    let is_es256_key = key
+        .alg
+        .as_ref()
+        .is_none_or(|alg| *alg == Algorithm::Assigned(iana::Algorithm::ES256));
+    let allows_verify = key.key_ops.is_empty()
+        || key
+            .key_ops
+            .contains(&coset::KeyOperation::Assigned(iana::KeyOperation::Verify));
     let is_p256 = key.kty == KeyType::Assigned(iana::KeyType::EC2)
         && param(Ec2KeyParameter::Crv)? == &Value::from(iana::EllipticCurve::P_256.to_i64());
     let x = param(Ec2KeyParameter::X)?.as_bytes()?;
     let y = param(Ec2KeyParameter::Y)?.as_bytes()?;
-    if !is_p256 || key.key_id.is_empty() {
+    if !is_p256 || !is_es256_key || !allows_verify || key.key_id.is_empty() {
         return None;
     }
     let point = [&[4], x.as_slice(), y].concat();

@@ -61,7 +61,9 @@ impl LogWriter {
         let checkpoint = writer.checkpoint()?;
         let tiles = DirTiles::new(dir);
         let hashes = Hashes::new(&checkpoint, &tiles, 0);
-        tree_hash(checkpoint.size(), &hashes)?;
+        if tree_hash(checkpoint.size(), &hashes)? != *checkpoint.hash() {
+            return Err(LogError::Corrupt("checkpoint hash doesn't match tree"));
+        }
         writer.last_checkpoint = Some(checkpoint);
         Ok(writer)
     }

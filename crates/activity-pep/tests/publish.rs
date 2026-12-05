@@ -229,6 +229,8 @@ async fn policies_can_only_name_the_caller() {
         // The KAS ignores case and merges repeated keys.
         r#"{"uuid":"1","body":{"dataAttributes":[],"dissem":[],"Dissem":[1]}}"#.into(),
         r#"{"uuid":"1","body":{"dissem":[1]},"body":{"dataAttributes":[],"dissem":[]}}"#.into(),
+        r#"{"uuid":{"pii":"alice@example.com"},"body":{"dataAttributes":[],"dissem":[]}}"#.into(),
+        r#"{"uuid":"alice@example.com","body":{"dataAttributes":[],"dissem":[]}}"#.into(),
         "junk".into(),
     ];
     for policy in refused {
