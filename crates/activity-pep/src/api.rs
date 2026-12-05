@@ -1,8 +1,9 @@
 //! HTTP API for apps.
 
+use crate::callers::{Callers, error};
 use crate::policy;
 use crate::registry::{Registry, RegistryError};
-use crate::token::{Person, TokenError, TokenVerifier};
+use crate::token::{Person, TokenVerifier};
 use activity_core::app::{self, OWNER, PUBLISHED};
 use activity_core::entry::{Entry, MAX_ENTRY_LEN, PartKind};
 use activity_core::note::MlDsa87NoteVerifier;
@@ -15,9 +16,8 @@ use axum::{Json, Router};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 use signed_note::NoteVerifier;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
 const REQUESTS_PER_HOUR: u32 = 100;
 
@@ -27,13 +27,11 @@ const REQUESTS_PER_HOUR: u32 = 100;
 pub struct NotATestLog;
 
 struct Service {
-    tokens: TokenVerifier,
+    callers: Callers,
     registry: Registry,
     origin: String,
     entries_url: String,
     http: reqwest::Client,
-    /// The current hour, and how many requests each account has made in it.
-    usage: Mutex<(i64, HashMap<String, u32>)>,
 }
 
 /// Serves `/v1/producers` and `/v1/activity`. `log_url` is where `activity-logd` listens.
@@ -51,12 +49,11 @@ pub fn router(
         return Err(NotATestLog);
     }
     let service = Service {
-        tokens,
+        callers: Callers::new(tokens, REQUESTS_PER_HOUR),
         registry,
         origin: origin.to_owned(),
         entries_url: format!("{log_url}/v1/entries"),
         http: reqwest::Client::new(),
-        usage: Mutex::default(),
     };
     Ok(Router::new()
         .route("/v1/producers", post(register).delete(forget))
@@ -70,7 +67,7 @@ async fn register(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let (Person { account, .. }, now) = service.limited_caller(&headers).await?;
+    let (Person { account, .. }, now) = service.callers.limited_caller(&headers).await?;
     let bad_request = |message| error(StatusCode::BAD_REQUEST, message);
     let body: Value = serde_json::from_slice(&body).map_err(|_| bad_request("malformed JSON"))?;
     let field = |name: &str| body[name].as_str().unwrap_or_default();
@@ -93,7 +90,7 @@ async fn forget(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let (Person { account, .. }, _) = service.caller(&headers).await?;
+    let (Person { account, .. }, _) = service.callers.caller(&headers).await?;
     service
         .with_registry(move |registry| registry.forget(&account))
         .await?;
@@ -105,7 +102,7 @@ async fn publish(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let (person, now) = service.limited_caller(&headers).await?;
+    let (person, now) = service.callers.limited_caller(&headers).await?;
     let malformed = |e| error(StatusCode::BAD_REQUEST, e);
     // The log checks the signature.
     let entry = Entry::decode(&body).map_err(malformed)?;
@@ -139,39 +136,6 @@ async fn publish(
 }
 
 impl Service {
-    /// Returns the caller and the time.
-    async fn caller(&self, headers: &HeaderMap) -> Result<(Person, i64), Response> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_or(0, |now| now.as_secs().cast_signed());
-        let token = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
-            .unwrap_or_default();
-        let person = self.tokens.person(token, now).await.map_err(|e| {
-            let status = match e {
-                TokenError::Invalid => StatusCode::UNAUTHORIZED,
-                TokenError::KeysUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            };
-            error(status, e)
-        })?;
-        Ok((person, now))
-    }
-
-    /// Like `caller`, but only if they may make another request this hour.
-    async fn limited_caller(&self, headers: &HeaderMap) -> Result<(Person, i64), Response> {
-        let (person, now) = self.caller(headers).await?;
-        let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
-        if usage.0 != now / 3600 {
-            *usage = (now / 3600, HashMap::new());
-        }
-        let requests = usage.1.entry(person.account.clone()).or_default();
-        if *requests >= REQUESTS_PER_HOUR {
-            return Err(error(StatusCode::TOO_MANY_REQUESTS, "try again in an hour"));
-        }
-        *requests += 1;
-        Ok((person, now))
-    }
-
     /// Runs a registry call where it can block.
     async fn with_registry<T: Send + 'static>(
         self: &Arc<Self>,
@@ -205,8 +169,4 @@ impl Service {
 fn names_only(person: &Person, tdf: &[u8]) -> bool {
     let is_own = |a: &String| a.starts_with(OWNER) && person.entitlements.contains(a);
     policy::readers(tdf).is_some_and(|readers| readers.len() <= 1 && readers.iter().all(is_own))
-}
-
-fn error(status: StatusCode, message: impl ToString) -> Response {
-    (status, Json(json!({"error": message.to_string()}))).into_response()
 }

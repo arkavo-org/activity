@@ -23,6 +23,13 @@ impl Index {
         }
     }
 
+    /// Adds an index of later entries.
+    pub fn append(&mut self, later: Self) {
+        for (reader, entries) in later.entries {
+            self.entries.entry(reader).or_default().extend(entries);
+        }
+    }
+
     /// Returns up to `limit` entries before `before` that list any of `readers`, newest first.
     #[must_use]
     pub fn find(&self, readers: &[String], before: u64, limit: usize) -> Vec<u64> {

@@ -24,13 +24,8 @@ fn append(dir: &Path, n: usize, tag: &str) {
 /// Polls and returns the new entries.
 fn poll(follower: &mut Follower) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
     let mut new = Vec::new();
-    let any = follower.poll(|index, entry| new.push((index, entry.to_vec())))?;
-    assert_eq!(any, !new.is_empty());
+    follower.poll(|index, entry| new.push((index, entry.to_vec())))?;
     Ok(new)
-}
-
-fn size(follower: &Follower) -> u64 {
-    follower.checkpoint().unwrap().0.size()
 }
 
 #[test]
@@ -38,18 +33,17 @@ fn follows_new_entries() {
     let dir = tempdir().unwrap();
     append(dir.path(), 3, "a");
     let mut follower = Follower::new(dir.path(), ORIGIN, signer().verifier());
-    assert!(follower.checkpoint().is_none());
     let first = poll(&mut follower).unwrap();
     assert_eq!(first, (0..).zip(batch(3, "a")).collect::<Vec<_>>());
 
     append(dir.path(), 300, "b");
     let second = poll(&mut follower).unwrap();
     assert_eq!(second, (3..).zip(batch(300, "b")).collect::<Vec<_>>());
-    assert_eq!(size(&follower), 303);
-    let signed = fs::read(dir.path().join("checkpoint")).unwrap();
-    assert_eq!(follower.checkpoint().unwrap().1, signed);
 
-    assert!(poll(&mut follower).unwrap().is_empty());
+    let checkpoint = follower.poll(|_, _| panic!("nothing is new")).unwrap();
+    assert_eq!(checkpoint.text.size(), 303);
+    let signed = fs::read_to_string(dir.path().join("checkpoint")).unwrap();
+    assert_eq!(checkpoint.signed, signed);
 }
 
 #[test]
@@ -58,7 +52,6 @@ fn follows_a_log_that_starts_empty() {
     append(dir.path(), 0, "a");
     let mut follower = Follower::new(dir.path(), ORIGIN, signer().verifier());
     assert!(poll(&mut follower).unwrap().is_empty());
-    assert_eq!(size(&follower), 0);
     append(dir.path(), 1, "a");
     assert_eq!(poll(&mut follower).unwrap().len(), 1);
 }
@@ -77,7 +70,6 @@ fn notices_rewritten_and_shortened_logs() {
         for _ in 0..2 {
             let error = poll(&mut follower).unwrap_err();
             assert!(matches!(error, LogError::Corrupt(_)), "{error}");
-            assert_eq!(size(&follower), 5);
         }
     }
 }

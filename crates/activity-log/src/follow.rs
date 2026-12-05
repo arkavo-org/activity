@@ -4,7 +4,14 @@ use crate::{LogError, leaf_hash};
 use activity_core::note::{MlDsa87NoteVerifier, open_signed_checkpoint};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tlog_checkpoint::CheckpointText;
+
+/// A signed checkpoint.
+pub struct Checkpoint {
+    pub text: CheckpointText,
+    pub signed: String,
+}
 
 /// Follows a log as it grows, and checks that it only ever adds entries.
 pub struct Follower {
@@ -12,7 +19,6 @@ pub struct Follower {
     origin: String,
     key: MlDsa87NoteVerifier,
     subtrees: Subtrees,
-    latest: Option<(CheckpointText, Vec<u8>)>,
 }
 
 impl Follower {
@@ -23,11 +29,10 @@ impl Follower {
             origin: origin.into(),
             key,
             subtrees: Subtrees::default(),
-            latest: None,
         }
     }
 
-    /// Passes on the entries added since the last call, and returns whether there were any.
+    /// Passes on the entries added since the last call, and returns the checkpoint they match.
     ///
     /// `f` gets each index and entry before anything is checked, so discard what it collected if
     /// this returns an error. The next call then starts from the same place.
@@ -36,9 +41,9 @@ impl Follower {
     ///
     /// Returns [`LogError::Io`] if the log can't be read now. Any other error means that the log
     /// is corrupt, or that entries from an earlier call were changed or removed.
-    pub fn poll(&mut self, mut f: impl FnMut(u64, &[u8])) -> Result<bool, LogError> {
-        let signed = fs::read(self.dir.join("checkpoint"))?;
-        let checkpoint = open_signed_checkpoint(&signed, &self.origin, &self.key)?;
+    pub fn poll(&mut self, mut f: impl FnMut(u64, &[u8])) -> Result<Arc<Checkpoint>, LogError> {
+        let signed = fs::read_to_string(self.dir.join("checkpoint"))?;
+        let checkpoint = open_signed_checkpoint(signed.as_bytes(), &self.origin, &self.key)?;
         let old_size = self.subtrees.size();
         if checkpoint.size() < old_size {
             return Err(LogError::Corrupt("entries were removed"));
@@ -61,13 +66,9 @@ impl Follower {
             return Err(LogError::Corrupt("entries don't match the checkpoint"));
         }
         self.subtrees = subtrees;
-        self.latest = Some((checkpoint, signed));
-        Ok(self.subtrees.size() > old_size)
-    }
-
-    /// The last checkpoint that passed every check, and its signed bytes.
-    #[must_use]
-    pub fn checkpoint(&self) -> Option<&(CheckpointText, Vec<u8>)> {
-        self.latest.as_ref()
+        Ok(Arc::new(Checkpoint {
+            text: checkpoint,
+            signed,
+        }))
     }
 }

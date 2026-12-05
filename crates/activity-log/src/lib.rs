@@ -6,7 +6,7 @@ mod replay;
 mod tiles;
 mod writer;
 
-pub use follow::Follower;
+pub use follow::{Checkpoint, Follower};
 pub use replay::{read_checkpoint, read_entry, replay};
 pub use tiles::DirTiles;
 pub use writer::LogWriter;

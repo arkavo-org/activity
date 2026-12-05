@@ -185,6 +185,7 @@ impl DecisionServer {
             .map(|e| {
                 let needs = &e["resource"]["properties"]["attribute_value_fqns"];
                 let needs = needs.as_array().unwrap();
+                assert!(!needs.is_empty());
                 json!({"decision": needs.iter().any(|a| has.contains(a))})
             })
             .collect();
