@@ -52,15 +52,65 @@ impl Index {
 mod tests {
     use super::*;
     use activity_core::entry::{Entry, PartKind};
-    use ciborium::Value;
+    use base64::{Engine, prelude::BASE64_STANDARD};
+    use opentdf_protocol::{
+        CborPayload, EncryptionInformation, EncryptionMethod, IntegrityInformation, KeyAccess,
+        PolicyBinding, RootSignature, TdfCbor, TdfCborManifest,
+    };
     use std::collections::BTreeMap;
 
     fn tdf(policy: &str) -> Vec<u8> {
-        let nest = |key: u64, value| Value::Map(vec![(key.into(), value)]);
-        let policy = policy.as_bytes().to_vec().into();
-        let mut out = Vec::new();
-        ciborium::into_writer(&nest(4, nest(1, nest(5, policy))), &mut out).unwrap();
-        out
+        TdfCbor {
+            tdf: "cbor".into(),
+            version: [1, 0, 0],
+            created: None,
+            manifest: TdfCborManifest {
+                encryption_information: EncryptionInformation {
+                    encryption_type: "split".into(),
+                    key_access: vec![KeyAccess {
+                        access_type: "wrapped".into(),
+                        url: "https://kas.example.com/api/kas".into(),
+                        protocol: "kas".into(),
+                        wrapped_key: BASE64_STANDARD.encode([0x33; 60]),
+                        policy_binding: PolicyBinding {
+                            alg: "HS384".into(),
+                            hash: BASE64_STANDARD.encode([0x30; 48]),
+                        },
+                        encrypted_metadata: None,
+                        kid: None,
+                        sid: None,
+                        ephemeral_public_key: None,
+                        schema_version: None,
+                    }],
+                    method: EncryptionMethod {
+                        algorithm: "AES-256-GCM".into(),
+                        iv: BASE64_STANDARD.encode([0; 12]),
+                        is_streamable: true,
+                    },
+                    integrity_information: IntegrityInformation {
+                        root_signature: RootSignature {
+                            alg: "HS384".into(),
+                            sig: BASE64_STANDARD.encode([0x66; 48]),
+                        },
+                        segment_hash_alg: "GMAC".into(),
+                        segments: vec![],
+                        segment_size_default: 0,
+                        encrypted_segment_size_default: 0,
+                    },
+                    policy: BASE64_STANDARD.encode(policy),
+                },
+                assertions: None,
+            },
+            payload: CborPayload {
+                payload_type: "inline".into(),
+                protocol: "binary".into(),
+                mime_type: None,
+                is_encrypted: true,
+                value: vec![9; 50],
+            },
+        }
+        .to_bytes()
+        .unwrap()
     }
 
     fn name(reader: &str) -> String {
