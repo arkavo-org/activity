@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "activity-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ciborium",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "activity-log"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "activity-core",
  "axum",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "activity-pep"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "activity-core",
  "activity-log",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "activity-verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "activity-core",
  "activity-log",
