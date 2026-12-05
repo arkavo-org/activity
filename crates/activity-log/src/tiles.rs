@@ -60,38 +60,109 @@ pub(crate) fn bundle_path(n: u64, width: u32) -> String {
     TlogTile::new(0, n, width, Some(PathElem::Entries)).path()
 }
 
-/// Reads the first `width` entries of a bundle.
-pub(crate) fn read_bundle(dir: &Path, n: u64, width: u32) -> Result<Vec<Vec<u8>>, LogError> {
+/// Reads the raw bytes of a bundle file (partial or full).
+pub(crate) fn read_bundle_raw(dir: &Path, n: u64, width: u32) -> Result<Vec<u8>, LogError> {
     let full = bundle_path(n, TlogTile::FULL_WIDTH);
-    let data = read_tile(dir, &bundle_path(n, width), &full)?;
-    let mut rest = data.as_slice();
-    (0..width)
-        .map(|_| {
-            let (len, tail) = rest
-                .split_first_chunk()
-                .ok_or(LogError::Corrupt("entry bundle"))?;
-            let (entry, tail) = tail
-                .split_at_checked(u16::from_be_bytes(*len).into())
-                .ok_or(LogError::Corrupt("entry bundle"))?;
-            rest = tail;
-            Ok(entry.to_vec())
-        })
-        .collect()
+    Ok(read_tile(dir, &bundle_path(n, width), &full)?)
 }
 
-/// Encodes entries as a bundle.
-pub(crate) fn encode_bundle(entries: &[Vec<u8>]) -> Result<Vec<u8>, LogError> {
-    let mut out = Vec::new();
+/// Parses the first `width` entries of a raw bundle as borrowed slices, returning them along
+/// with the exact byte length of those `width` entries.
+pub(crate) fn parse_bundle_prefix(
+    data: &[u8],
+    width: u32,
+) -> Result<(Vec<&[u8]>, usize), LogError> {
+    let mut rest = data;
+    let mut entries = Vec::with_capacity(width as usize);
+    for _ in 0..width {
+        let (len, tail) = rest
+            .split_first_chunk()
+            .ok_or(LogError::Corrupt("entry bundle"))?;
+        let (entry, tail) = tail
+            .split_at_checked(u16::from_be_bytes(*len).into())
+            .ok_or(LogError::Corrupt("entry bundle"))?;
+        entries.push(entry);
+        rest = tail;
+    }
+    Ok((entries, data.len() - rest.len()))
+}
+
+/// Visits the first `width` entries of a bundle without copying each entry.
+pub(crate) fn visit_bundle(
+    dir: &Path,
+    n: u64,
+    width: u32,
+    mut f: impl FnMut(u32, &[u8]) -> Result<(), LogError>,
+) -> Result<(), LogError> {
+    let data = read_bundle_raw(dir, n, width)?;
+    let mut rest = data.as_slice();
+    for offset in 0..width {
+        let (len, tail) = rest
+            .split_first_chunk()
+            .ok_or(LogError::Corrupt("entry bundle"))?;
+        let (entry, tail) = tail
+            .split_at_checked(u16::from_be_bytes(*len).into())
+            .ok_or(LogError::Corrupt("entry bundle"))?;
+        rest = tail;
+        f(offset, entry)?;
+    }
+    Ok(())
+}
+
+/// Reads a single entry at `offset` within bundle `n` without allocating the other entries.
+pub(crate) fn read_bundle_entry(
+    dir: &Path,
+    n: u64,
+    width: u32,
+    offset: u32,
+) -> Result<Vec<u8>, LogError> {
+    if offset >= width {
+        return Err(LogError::NoSuchEntry);
+    }
+    let data = read_bundle_raw(dir, n, width)?;
+    let mut rest = data.as_slice();
+    for i in 0..=offset {
+        let (len, tail) = rest
+            .split_first_chunk()
+            .ok_or(LogError::Corrupt("entry bundle"))?;
+        let (entry, tail) = tail
+            .split_at_checked(u16::from_be_bytes(*len).into())
+            .ok_or(LogError::Corrupt("entry bundle"))?;
+        if i == offset {
+            return Ok(entry.to_vec());
+        }
+        rest = tail;
+    }
+    Err(LogError::NoSuchEntry)
+}
+
+/// Appends length-prefixed entries onto an existing bundle buffer.
+pub(crate) fn append_encoded_entries(
+    out: &mut Vec<u8>,
+    entries: &[Vec<u8>],
+) -> Result<(), LogError> {
+    let extra: usize = entries.iter().map(|e| 2 + e.len()).sum();
+    out.reserve(extra);
     for entry in entries {
         let len = u16::try_from(entry.len()).map_err(|_| LogError::EntryTooLarge)?;
         out.extend(len.to_be_bytes());
         out.extend(entry);
     }
+    Ok(())
+}
+
+/// Encodes entries as a bundle.
+pub(crate) fn encode_bundle(entries: &[Vec<u8>]) -> Result<Vec<u8>, LogError> {
+    let mut out = Vec::new();
+    append_encoded_entries(&mut out, entries)?;
     Ok(out)
 }
 
-/// Replaces a file so that a crash leaves either the old or the new content.
-pub(crate) fn write_durably(path: &Path, data: &[u8]) -> io::Result<()> {
+/// Writes and syncs a temporary file and atomically renames it to `path`.
+///
+/// The caller must sync the returned parent directory before committing a checkpoint that
+/// references `path`.
+pub(crate) fn write_file_and_rename(path: &Path, data: &[u8]) -> io::Result<PathBuf> {
     let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
     create_dir_durably(dir)?;
     let mut tmp = path.as_os_str().to_owned();
@@ -100,6 +171,12 @@ pub(crate) fn write_durably(path: &Path, data: &[u8]) -> io::Result<()> {
     file.write_all(data)?;
     file.sync_all()?;
     fs::rename(&tmp, path)?;
+    Ok(dir.to_path_buf())
+}
+
+/// Replaces a file so that a crash leaves either the old or the new content.
+pub(crate) fn write_durably(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = write_file_and_rename(path, data)?;
     File::open(dir)?.sync_all()
 }
 

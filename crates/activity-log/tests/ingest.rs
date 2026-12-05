@@ -148,3 +148,64 @@ async fn eu_logs_refuse_identity_parts() {
     let core_only = build(PRODUCER, 9, 0, &[PartKind::Core]);
     assert_eq!(post(&s, core_only).await, (200, json!({"index": 0})));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_producers_and_duplicate_retries_group_commit() {
+    let dir = tempdir().unwrap();
+    let mut producers = HashMap::new();
+    for p in 0..8u8 {
+        let name = format!("producer-{p}.example");
+        producers.insert(name.clone(), note_signer(&name, 20 + p).verifier());
+    }
+    let config = |producers| ingest::Config {
+        producers,
+        app_keys: dir.path().join("apps"),
+        refuse_identity: false,
+    };
+    let writer = LogWriter::open(dir.path(), ORIGIN, note_signer(ORIGIN, 7)).unwrap();
+    let router = ingest::router(writer, config(producers.clone())).unwrap();
+
+    // 8 producers each submit 10 entries in order, plus a concurrent duplicate retry of seq 0.
+    let mut handles = Vec::new();
+    for p in 0..8u8 {
+        let name = format!("producer-{p}.example");
+        let seed = 20 + p;
+        let r = router.clone();
+        handles.push(tokio::spawn(async move {
+            let first = signed_by(&name, seed, 0);
+            let (a, b) = tokio::join!(post(&r, first.clone()), post(&r, first));
+            assert_eq!(a.0, 200);
+            assert_eq!(b.0, 200);
+            assert_eq!(
+                a.1, b.1,
+                "concurrent duplicate retry must return same index"
+            );
+
+            let mut indexes = vec![a.1["index"].as_u64().unwrap()];
+            for seq in 1..10u64 {
+                let (status, body) = post(&r, signed_by(&name, seed, seq)).await;
+                assert_eq!(status, 200);
+                indexes.push(body["index"].as_u64().unwrap());
+            }
+            indexes
+        }));
+    }
+
+    let mut all_indexes = Vec::new();
+    for h in handles {
+        all_indexes.extend(h.await.unwrap());
+    }
+    all_indexes.sort_unstable();
+    let expected: Vec<u64> = (0..80).collect();
+    assert_eq!(all_indexes, expected);
+    assert_eq!(check(&dir), 80);
+
+    // Dropping router releases writer.lock synchronously so restart succeeds immediately.
+    drop(router);
+    let writer = LogWriter::open(dir.path(), ORIGIN, note_signer(ORIGIN, 7)).unwrap();
+    let router = ingest::router(writer, config(producers)).unwrap();
+    assert_eq!(
+        post(&router, signed_by("producer-0.example", 20, 10)).await,
+        (200, json!({"index": 80}))
+    );
+}

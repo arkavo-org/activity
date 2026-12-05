@@ -5,6 +5,7 @@
 use crate::{note, tdf};
 use ciborium::Value;
 use ml_dsa::{MlDsa87, SigningKey, VerifyingKey};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
 /// Largest encoded entry. Tile entry bundles use 16-bit length prefixes.
@@ -75,27 +76,46 @@ pub struct Envelope {
 
 impl Envelope {
     fn encode(&self) -> Vec<u8> {
-        let parts = self.parts.iter().map(|(kind, part)| {
-            let hashes = [
-                part.tdf_hash,
-                part.ciphertext_hash,
-                part.policy_hash,
-                part.plaintext_commitment,
-                part.key_commitment,
-            ];
-            (kind_value(*kind), record(hashes.map(|h| h.to_vec().into())))
-        });
-        encode(&record([
-            VERSION.into(),
-            ACTIVITY.into(),
-            self.log_origin.as_str().into(),
-            self.producer_id.as_str().into(),
-            self.producer_seq.into(),
-            self.time_bucket.into(),
-            self.profile_id.as_str().into(),
-            self.owner_tag.to_vec().into(),
-            Value::Map(parts.collect()),
-        ]))
+        let cap = 64
+            + self.log_origin.len()
+            + self.producer_id.len()
+            + self.profile_id.len()
+            + self.parts.len() * 260;
+        let mut out = Vec::with_capacity(cap);
+        cbor_head(&mut out, 5, 9);
+        cbor_uint(&mut out, 1);
+        cbor_uint(&mut out, VERSION);
+        cbor_uint(&mut out, 2);
+        cbor_uint(&mut out, ACTIVITY);
+        cbor_uint(&mut out, 3);
+        cbor_text(&mut out, &self.log_origin);
+        cbor_uint(&mut out, 4);
+        cbor_text(&mut out, &self.producer_id);
+        cbor_uint(&mut out, 5);
+        cbor_uint(&mut out, self.producer_seq);
+        cbor_uint(&mut out, 6);
+        cbor_uint(&mut out, self.time_bucket);
+        cbor_uint(&mut out, 7);
+        cbor_text(&mut out, &self.profile_id);
+        cbor_uint(&mut out, 8);
+        cbor_bytes(&mut out, &self.owner_tag);
+        cbor_uint(&mut out, 9);
+        cbor_head(&mut out, 5, self.parts.len() as u64);
+        for (kind, part) in &self.parts {
+            cbor_uint(&mut out, *kind as u64);
+            cbor_head(&mut out, 5, 5);
+            cbor_uint(&mut out, 1);
+            cbor_bytes(&mut out, &part.tdf_hash);
+            cbor_uint(&mut out, 2);
+            cbor_bytes(&mut out, &part.ciphertext_hash);
+            cbor_uint(&mut out, 3);
+            cbor_bytes(&mut out, &part.policy_hash);
+            cbor_uint(&mut out, 4);
+            cbor_bytes(&mut out, &part.plaintext_commitment);
+            cbor_uint(&mut out, 5);
+            cbor_bytes(&mut out, &part.key_commitment);
+        }
+        out
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, EntryError> {
@@ -167,24 +187,38 @@ impl Entry {
             signature,
             parts,
         };
-        if entry.encode().len() > MAX_ENTRY_LEN {
+        if entry.encoded_len() > MAX_ENTRY_LEN {
             return Err(EntryError::TooLarge);
         }
         Ok(entry)
     }
 
+    fn encoded_len(&self) -> usize {
+        let mut len = 1 // 3-element array head (0x83)
+            + cbor_head_len(self.envelope_bytes.len() as u64)
+            + self.envelope_bytes.len()
+            + cbor_head_len(self.signature.len() as u64)
+            + self.signature.len()
+            + cbor_head_len(self.parts.len() as u64);
+        for (kind, part) in &self.parts {
+            len += cbor_head_len(*kind as u64) + cbor_head_len(part.len() as u64) + part.len();
+        }
+        len
+    }
+
     /// Encodes the entry as it's stored in the log.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let parts = self
-            .parts
-            .iter()
-            .map(|(kind, part)| (kind_value(*kind), part.clone().into()));
-        encode(&Value::Array(vec![
-            self.envelope_bytes.clone().into(),
-            self.signature.clone().into(),
-            Value::Map(parts.collect()),
-        ]))
+        let mut out = Vec::with_capacity(self.encoded_len());
+        cbor_head(&mut out, 4, 3);
+        cbor_bytes(&mut out, &self.envelope_bytes);
+        cbor_bytes(&mut out, &self.signature);
+        cbor_head(&mut out, 5, self.parts.len() as u64);
+        for (kind, part) in &self.parts {
+            cbor_uint(&mut out, *kind as u64);
+            cbor_bytes(&mut out, part);
+        }
+        out
     }
 
     /// Decodes an entry. This doesn't check its signature or parts.
@@ -232,6 +266,39 @@ impl Entry {
             return Err(EntryError::BadSignature);
         }
         let envelope = self.envelope()?;
+        self.verify_envelope(origin, envelope)
+    }
+
+    /// Decodes the envelope once, looks up the producer's key via `key_for`, and checks the
+    /// signature, log origin and every part.
+    ///
+    /// Returns `Ok(None)` if `key_for` returns `None` (unknown producer).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the envelope is malformed, the signature is invalid, the origin
+    /// doesn't match, or any part doesn't match the envelope.
+    pub fn verify_with<K: Borrow<VerifyingKey<MlDsa87>>>(
+        &self,
+        origin: &str,
+        key_for: impl FnOnce(&str) -> Option<K>,
+    ) -> Result<Option<Envelope>, EntryError> {
+        let envelope = self.envelope()?;
+        let Some(key) = key_for(&envelope.producer_id) else {
+            return Ok(None);
+        };
+        if !note::verify(
+            key.borrow(),
+            &self.envelope_bytes,
+            ENVELOPE_CONTEXT,
+            &self.signature,
+        ) {
+            return Err(EntryError::BadSignature);
+        }
+        self.verify_envelope(origin, envelope).map(Some)
+    }
+
+    fn verify_envelope(&self, origin: &str, envelope: Envelope) -> Result<Envelope, EntryError> {
         if envelope.log_origin != origin {
             return Err(EntryError::WrongOrigin);
         }
@@ -257,11 +324,51 @@ impl Entry {
     }
 }
 
-fn encode(value: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    // Writing CBOR values to a Vec can't fail.
-    let _ = ciborium::into_writer(value, &mut out);
-    out
+fn cbor_head_len(val: u64) -> usize {
+    if val < 24 {
+        1
+    } else if val <= u64::from(u8::MAX) {
+        2
+    } else if val <= u64::from(u16::MAX) {
+        3
+    } else if val <= u64::from(u32::MAX) {
+        5
+    } else {
+        9
+    }
+}
+
+fn cbor_head(out: &mut Vec<u8>, major: u8, val: u64) {
+    let prefix = major << 5;
+    if val < 24 {
+        out.push(prefix | (val as u8));
+    } else if let Ok(v) = u8::try_from(val) {
+        out.push(prefix | 24);
+        out.push(v);
+    } else if let Ok(v) = u16::try_from(val) {
+        out.push(prefix | 25);
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if let Ok(v) = u32::try_from(val) {
+        out.push(prefix | 26);
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        out.push(prefix | 27);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+fn cbor_uint(out: &mut Vec<u8>, val: u64) {
+    cbor_head(out, 0, val);
+}
+
+fn cbor_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    cbor_head(out, 2, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+fn cbor_text(out: &mut Vec<u8>, text: &str) {
+    cbor_head(out, 3, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
 }
 
 fn decode(bytes: &[u8]) -> Result<Value, EntryError> {
@@ -275,21 +382,12 @@ fn canonical<T>(is_canonical: bool, value: T) -> Result<T, EntryError> {
         .ok_or(EntryError::Malformed("encoding: not canonical"))
 }
 
-/// A map with keys 1, 2, 3, …
-fn record<const N: usize>(values: [Value; N]) -> Value {
-    Value::Map((1u64..).map(Value::from).zip(values).collect())
-}
-
-/// The inverse of [`record`].
+/// The inverse of a map with keys 1, 2, 3, …
 fn fields<const N: usize>(value: Value) -> Result<[Value; N], EntryError> {
     let values: Vec<Value> = map(value)?.into_iter().map(|(_, v)| v).collect();
     values
         .try_into()
         .map_err(|_| EntryError::Malformed("number of fields"))
-}
-
-fn kind_value(kind: PartKind) -> Value {
-    (kind as u64).into()
 }
 
 fn map(value: Value) -> Result<Vec<(Value, Value)>, EntryError> {
