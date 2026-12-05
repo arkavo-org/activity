@@ -1,8 +1,8 @@
-use crate::LogError;
 use crate::tiles::{
     DirTiles, append_encoded_entries, bundle_path, create_dir_durably, encode_bundle,
     parse_bundle_prefix, read_bundle_raw, write_durably, write_file_and_rename,
 };
+use crate::{LogError, leaf_hash};
 use activity_core::entry::MAX_ENTRY_LEN;
 use activity_core::note::{MlDsa87NoteSigner, sign_checkpoint};
 use std::cell::RefCell;
@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tlog_checkpoint::CheckpointText;
 use tlog_core::{
-    EMPTY_HASH, Hash, HashReader, TlogError, record_hash, stored_hash_index, stored_hashes,
+    EMPTY_HASH, Hash, HashReader, TlogError, stored_hash_index, stored_hashes_for_record_hash,
     tree_hash,
 };
 use tlog_tiles::{TileHashReader, TlogTile};
@@ -92,7 +92,7 @@ impl LogWriter {
         let tiles = DirTiles::new(&self.dir);
         let hashes = Hashes::new(&checkpoint, &tiles, entries.len());
         for (index, entry) in (old_size..).zip(entries) {
-            let new = stored_hashes(index, entry, &hashes)?;
+            let new = stored_hashes_for_record_hash(index, leaf_hash(entry)?, &hashes)?;
             let mut known = hashes.known.borrow_mut();
             known.extend((stored_hash_index(0, index)..).zip(new));
         }
@@ -174,7 +174,7 @@ impl LogWriter {
                     .collect();
                 let expected_hashes = hashes.read_hashes(&leaf_indexes)?;
                 for (entry, expected) in existing.iter().zip(expected_hashes) {
-                    if record_hash(entry) != expected {
+                    if leaf_hash(entry)? != expected {
                         return Err(LogError::Corrupt("entry bundle"));
                     }
                 }

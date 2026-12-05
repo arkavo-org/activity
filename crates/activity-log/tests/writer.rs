@@ -1,7 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
+use activity_core::entry::PartKind;
 use activity_core::note::MlDsa87NoteSigner;
 use activity_log::{LogError, LogWriter, replay};
+use common::{batch, vector};
 use signed_note::KeyName;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -34,8 +38,15 @@ fn check(dir: &TempDir) -> u64 {
     seen
 }
 
-fn batch(n: usize, tag: &str) -> Vec<Vec<u8>> {
-    (0..n).map(|i| format!("{tag}-{i}").into_bytes()).collect()
+/// The test vector, made `len` bytes long by its signature.
+fn entry_of(len: usize) -> Vec<u8> {
+    let mut entry = vector();
+    entry.signature.clear();
+    // A signature this long has a 3-byte header instead of a 1-byte one.
+    entry.signature = vec![0; len - entry.encode().len() - 2];
+    let bytes = entry.encode();
+    assert_eq!(bytes.len(), len);
+    bytes
 }
 
 fn flip_byte(path: &Path) {
@@ -93,8 +104,8 @@ fn refuses_altered_tile_second_writer_and_oversized_entry() {
     let dir = tempdir().unwrap();
     let mut w = open(&dir);
     assert!(matches!(try_open(&dir), Err(LogError::Locked)));
-    assert!(w.append(&[vec![0; 65_536]]).is_err());
-    assert_eq!(w.append(&[vec![0; 65_535]]).unwrap(), 0..1);
+    assert!(w.append(&[entry_of(65_536)]).is_err());
+    assert_eq!(w.append(&[entry_of(65_535)]).unwrap(), 0..1);
     drop(w);
     flip_byte(&dir.path().join("tile/0/000.p/1"));
     assert!(try_open(&dir).is_err());
@@ -131,6 +142,34 @@ fn replay_detects_altered_and_missing_hash_tiles() {
     }
     fs::remove_file(dir.path().join("tile/0/000")).unwrap();
     assert!(!is_valid());
+}
+
+#[test]
+fn notices_changed_missing_and_extended_parts() {
+    // The tree hash doesn't cover parts, so these only differ in what the envelope says.
+    let mut changed = vector();
+    *changed
+        .parts
+        .get_mut(&PartKind::Core)
+        .unwrap()
+        .last_mut()
+        .unwrap() ^= 1;
+    let mut missing = vector();
+    missing.parts.remove(&PartKind::Identity);
+    let mut extended = vector();
+    extended.parts.get_mut(&PartKind::Core).unwrap().push(0);
+
+    for bad in [changed, missing, extended] {
+        let dir = tempdir().unwrap();
+        let mut w = open(&dir);
+        assert!(w.append(&[bad.encode()]).is_err());
+        assert_eq!(w.append(&[vector().encode()]).unwrap(), 0..1);
+        let bad = bad.encode();
+        let bundle = [&(bad.len() as u16).to_be_bytes()[..], &bad].concat();
+        fs::write(dir.path().join("tile/entries/000.p/1"), bundle).unwrap();
+        assert!(replay(dir.path(), ORIGIN, &signer().verifier(), |_, _| ()).is_err());
+        assert!(w.append(&batch(1, "b")).is_err());
+    }
 }
 
 #[test]

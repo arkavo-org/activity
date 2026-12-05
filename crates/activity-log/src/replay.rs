@@ -1,10 +1,10 @@
-use crate::LogError;
 use crate::tiles::{read_bundle_entry, read_hash_tile, visit_bundle};
+use crate::{LogError, leaf_hash};
 use activity_core::note::{MlDsa87NoteVerifier, open_signed_checkpoint};
 use std::collections::BTreeMap;
 use std::{fs, path::Path};
 use tlog_checkpoint::CheckpointText;
-use tlog_core::{EMPTY_HASH, HASH_SIZE, Hash, node_hash, record_hash};
+use tlog_core::{EMPTY_HASH, HASH_SIZE, Hash, node_hash};
 use tlog_tiles::TlogTile;
 
 const BUNDLE_LEN: u64 = TlogTile::FULL_WIDTH as u64;
@@ -84,7 +84,7 @@ pub fn replay(
         visit_bundle(dir, n, width, |offset, entry| {
             let index = base + u64::from(offset);
             f(index, entry);
-            let mut hash = record_hash(entry);
+            let mut hash = leaf_hash(entry)?;
             for height in 0..=(index + 1).trailing_zeros() {
                 if height > 0 {
                     let left = subtrees.pop().ok_or(LogError::Corrupt("tree shape"))?;

@@ -9,6 +9,13 @@ pub use replay::{read_checkpoint, read_entry, replay};
 pub use tiles::DirTiles;
 pub use writer::LogWriter;
 
+/// Checks an entry's parts and returns the hash that the log stores for it.
+fn leaf_hash(entry: &[u8]) -> Result<tlog_core::Hash, LogError> {
+    let entry = activity_core::entry::Entry::decode(entry)?;
+    entry.check_complete()?;
+    Ok(tlog_core::record_hash(&entry.leaf()))
+}
+
 /// Why the log couldn't be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
@@ -20,6 +27,8 @@ pub enum LogError {
     NoSuchEntry,
     #[error("log has tiles but no checkpoint")]
     MissingCheckpoint,
+    #[error("invalid entry: {0}")]
+    Entry(#[from] activity_core::entry::EntryError),
     #[error("log is corrupt: {0}")]
     Corrupt(&'static str),
     #[error("can't access log files: {0}")]

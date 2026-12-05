@@ -42,6 +42,12 @@ Each part must have an inline, encrypted binary payload.
 
 The decrypted payload is a 48-byte random salt followed by the activity record.
 
+## What the log hashes
+
+The log's hash for an entry is SHA-384 of the byte `0x00` followed by the entry's bytes up to the parts map: the array header, envelope and signature.
+
+The parts are covered by their hashes in the envelope. So if you may see only some of an entry's parts, you can still check that it's in the log. Always check the parts you have against the envelope too, because the log's hash alone doesn't cover them.
+
 ## Owner tag
 
 The owner tag lets an owner find their own entries in the log. It's HMAC-SHA384(owner secret, message), where the message is these joined together:
@@ -92,4 +98,4 @@ Save each entry before sending it. After a 500, a timeout or a lost connection, 
 
 ## Test vector
 
-[`entry-v1.hex`](../crates/activity-core/testdata/entry-v1.hex) is a valid entry with both parts, signed with the ML-DSA-87 key derived from a seed of 32 `0x01` bytes. Its log origin is `activity.arkavo.net/test`. Its owner tag, commitments and encrypted payloads are filler bytes.
+[`entry-v1.hex`](../crates/activity-core/testdata/entry-v1.hex) is a valid entry with both parts, signed with the ML-DSA-87 key derived from a seed of 32 `0x01` bytes. Its log origin is `activity.arkavo.net/test`. Its owner tag, commitments and encrypted payloads are filler bytes. The log's hash for it is `4ec7156b7cd2cdcc8a191f6f6af2b2ff16ccd65ed7bd81c6e451f1343822dac188e7e050f02a98d37d1d2dd3504afbe4`.

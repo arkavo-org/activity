@@ -30,6 +30,8 @@ pub enum EntryError {
     PartMismatch(PartKind),
     #[error(transparent)]
     Signing(#[from] signature::Error),
+    #[error("entry isn't in the log: {0}")]
+    NotInLog(#[from] tlog_core::TlogError),
 }
 
 /// Which part of an activity record a TDF holds.
@@ -206,13 +208,21 @@ impl Entry {
         len
     }
 
-    /// Encodes the entry as it's stored in the log.
+    /// The bytes that the log hashes: the encoded entry up to its parts. The envelope holds the
+    /// parts' hashes.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn leaf(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.encoded_len());
         cbor_head(&mut out, 4, 3);
         cbor_bytes(&mut out, &self.envelope_bytes);
         cbor_bytes(&mut out, &self.signature);
+        out
+    }
+
+    /// Encodes the entry as it's stored in the log.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.leaf();
         cbor_head(&mut out, 5, self.parts.len() as u64);
         for (kind, part) in &self.parts {
             cbor_uint(&mut out, *kind as u64);
@@ -305,22 +315,41 @@ impl Entry {
         if !envelope.time_bucket.is_multiple_of(3600) {
             return Err(EntryError::Malformed("time bucket"));
         }
-        for kind in [PartKind::Core, PartKind::Identity] {
-            let matches = match (envelope.parts.get(&kind), self.parts.get(&kind)) {
-                (None, None) => true,
-                (Some(expected), Some(part)) => {
-                    let actual = tdf::digests(part)?;
-                    actual.tdf == expected.tdf_hash
-                        && actual.ciphertext == expected.ciphertext_hash
-                        && actual.policy == expected.policy_hash
-                }
-                _ => false,
-            };
+        self.check_all_parts(&envelope)?;
+        Ok(envelope)
+    }
+
+    /// Checks that the entry has every part its envelope lists, and that they match it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a part is missing, changed or not in the envelope.
+    pub fn check_complete(&self) -> Result<(), EntryError> {
+        self.check_all_parts(&self.envelope()?)
+    }
+
+    fn check_all_parts(&self, envelope: &Envelope) -> Result<(), EntryError> {
+        let mut listed = envelope.parts.keys();
+        if let Some(missing) = listed.find(|kind| !self.parts.contains_key(kind)) {
+            return Err(EntryError::PartMismatch(*missing));
+        }
+        self.check_parts(envelope)
+    }
+
+    /// Checks the parts that are present. Readers only get the ones they may see.
+    pub(crate) fn check_parts(&self, envelope: &Envelope) -> Result<(), EntryError> {
+        for (kind, part) in &self.parts {
+            let actual = tdf::digests(part)?;
+            let matches = envelope.parts.get(kind).is_some_and(|expected| {
+                actual.tdf == expected.tdf_hash
+                    && actual.ciphertext == expected.ciphertext_hash
+                    && actual.policy == expected.policy_hash
+            });
             if !matches {
-                return Err(EntryError::PartMismatch(kind));
+                return Err(EntryError::PartMismatch(*kind));
             }
         }
-        Ok(envelope)
+        Ok(())
     }
 }
 
@@ -530,6 +559,18 @@ mod tests {
     }
 
     #[test]
+    fn leaf_covers_the_signature_but_not_the_parts() {
+        let full = entry(10, 10);
+        assert!(full.encode().starts_with(&full.leaf()));
+        let mut without_part = full.clone();
+        without_part.parts.remove(&PartKind::Identity);
+        assert_eq!(without_part.leaf(), full.leaf());
+        let mut resigned = full.clone();
+        resigned.signature[0] ^= 1;
+        assert_ne!(resigned.leaf(), full.leaf());
+    }
+
+    #[test]
     fn rejects_bad_signature() {
         let mut e = entry(10, 10);
         e.signature[0] ^= 1;
@@ -606,5 +647,14 @@ mod tests {
         let e = Entry::decode(&bytes).unwrap();
         assert_eq!(e.encode(), bytes);
         e.verify(ORIGIN, &key()).unwrap();
+        let leaf: String = tlog_core::record_hash(&e.leaf())
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            leaf,
+            "4ec7156b7cd2cdcc8a191f6f6af2b2ff16ccd65ed7bd81c6e451f1343822dac188e7e050f02a98d37d1d2dd3504afbe4"
+        );
     }
 }
