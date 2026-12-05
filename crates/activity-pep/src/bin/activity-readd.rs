@@ -26,6 +26,10 @@ struct Args {
     /// The log's verifier key, as printed by activity-logd.
     #[arg(long)]
     vkey: String,
+    /// File that remembers the newest checkpoint, so that removed entries are noticed after a
+    /// restart. Keep it outside the log directory. Created if it doesn't exist.
+    #[arg(long)]
+    seen: PathBuf,
     /// This service's client ID at the issuer.
     #[arg(long)]
     client_id: String,
@@ -66,7 +70,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         client_secret: fs::read_to_string(args.client_secret_file)?.trim().into(),
     })?;
     let key = MlDsa87NoteVerifier::from_vkey(&args.vkey)?;
-    let log = Arc::new(Log::open(&args.dir, &args.origin, key)?);
+    let log = Arc::new(Log::open(&args.dir, &args.origin, key, &args.seen)?);
     let router = read::router(log.clone(), tokens, decisions);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     println!("Listening on {}", listener.local_addr()?);

@@ -43,10 +43,10 @@ Nothing but the publishing service and the KASes should be able to reach `activi
 ```sh
 cargo run --bin activity-readd -- \
   --dir log --origin activity.arkavo.net/test --vkey '<log key>' \
-  --client-id '<client ID>' --client-secret-file client.secret
+  --client-id '<client ID>' --client-secret-file client.secret --seen newest-checkpoint
 ```
 
-The client ID and secret are this service's sign-in at `identity.arkavo.net`. The service listens on `127.0.0.1:8602` and has no TLS. If entries it already checked are changed or removed, it stops.
+The client ID and secret are this service's sign-in at `identity.arkavo.net`. The service listens on `127.0.0.1:8602` and has no TLS. If entries it already checked are changed or removed, it stops and won't start again. It remembers what it checked in the `--seen` file, so delete that file if you recreate a test log.
 
 **This won't return anything yet.** It needs [authnz-rs#172](https://github.com/arkavo-org/authnz-rs/issues/172) and [arkavo-rs#175](https://github.com/arkavo-org/arkavo-rs/issues/175).
 

@@ -13,8 +13,9 @@ struct Policy {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Body {
-    data_attributes: Vec<Attribute>,
-    dissem: Vec<IgnoredAny>,
+    // SDKs write `null` for empty lists.
+    data_attributes: Option<Vec<Attribute>>,
+    dissem: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize)]
@@ -23,15 +24,33 @@ struct Attribute {
     attribute: String,
 }
 
-/// Returns the attributes in a TDF's policy, if that's all it has. Anything else is refused,
-/// because the KAS ignores case and merges repeated fields.
+/// Attribute listing who may read a part.
+const READER: &str = "https://arkavo.net/attr/log-reader/value/";
+/// The authorization service refuses to decide about parts with more.
+const MAX_READERS: usize = 20;
+
+/// Returns the readers in a TDF's policy, if that's all it has. Anything else is refused, because
+/// the KAS ignores case and merges repeated fields.
 #[must_use]
 pub fn readers(tdf: &[u8]) -> Option<Vec<String>> {
     let policy = activity_core::tdf::policy(tdf)?;
-    let Body {
-        data_attributes,
-        dissem,
-    } = serde_json::from_slice::<Policy>(&policy).ok()?.body;
-    let attributes = data_attributes.into_iter().map(|a| a.attribute);
-    dissem.is_empty().then(|| attributes.collect())
+    let body = serde_json::from_slice::<Policy>(&policy).ok()?.body;
+    let attributes = body.data_attributes.unwrap_or_default().into_iter();
+    let readers: Vec<String> = attributes.map(|a| a.attribute).collect();
+    let is_valid = readers.len() <= MAX_READERS
+        && readers.iter().all(|r| is_reader(r))
+        && body.dissem.unwrap_or_default().is_empty();
+    is_valid.then_some(readers)
+}
+
+/// Whether this is a reader attribute that the authorization service accepts.
+fn is_reader(attribute: &str) -> bool {
+    let name = attribute.strip_prefix(READER).unwrap_or_default();
+    let is_inner = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let is_end = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    let bytes = name.as_bytes();
+    bytes.len() <= 253
+        && bytes.iter().copied().all(is_inner)
+        && is_end(bytes.first())
+        && is_end(bytes.last())
 }

@@ -63,10 +63,14 @@ mod tests {
         out
     }
 
+    fn name(reader: &str) -> String {
+        format!("https://arkavo.net/attr/log-reader/value/{reader}")
+    }
+
     fn policy(readers: &[&str]) -> String {
         let attributes: Vec<_> = readers
             .iter()
-            .map(|r| format!(r#"{{"attribute":"{r}"}}"#))
+            .map(|r| format!(r#"{{"attribute":"{}"}}"#, name(r)))
             .collect();
         let attributes = attributes.join(",");
         format!(r#"{{"uuid":"1","body":{{"dataAttributes":[{attributes}],"dissem":[]}}}}"#)
@@ -87,7 +91,7 @@ mod tests {
     }
 
     fn find(index: &Index, readers: &[&str], before: u64, limit: usize) -> Vec<u64> {
-        let readers: Vec<_> = readers.iter().map(|&r| r.to_owned()).collect();
+        let readers: Vec<_> = readers.iter().map(|r| name(r)).collect();
         index.find(&readers, before, limit)
     }
 
@@ -108,15 +112,37 @@ mod tests {
 
     #[test]
     fn skips_policies_it_cant_read() {
-        let repeated = r#"{"uuid":"1","body":{"dataAttributes":[{"attribute":"a"}],"dissem":[]},
-            "body":{"dataAttributes":[{"attribute":"b"}],"dissem":[]}}"#;
-        let shared = r#"{"uuid":"1","body":{"dataAttributes":[{"attribute":"a"}],"dissem":["x"]}}"#;
+        let a = policy(&["a"]);
+        let body = &a[r#"{"uuid":"1","#.len()..];
+        let repeated = format!("{},{body}", &a[..a.len() - 1]);
+        let long = "a".repeat(254);
         let mut index = Index::default();
-        for (i, policy) in (0..).zip([policy(&[]).as_str(), "junk", repeated, shared]) {
+        let unreadable = [
+            policy(&[]),
+            "junk".into(),
+            repeated,
+            a.replace(r#""dissem":[]"#, r#""dissem":["x"]"#),
+            policy(&["a", "b"]).replace(&name("b"), "junk"),
+            policy(&["a", "b"]).replace(&name("b"), "https://arkavo.net/attr/other/value/b"),
+            policy(&["a", "b/c"]),
+            policy(&["a", "-b"]),
+            policy(&["a", ""]),
+            policy(&["a", &long]),
+            policy(&["a"; 21]), // the platform's limit is 20
+        ];
+        for (i, policy) in (0..).zip(&unreadable) {
             index.add(i, &entry(&[policy]));
         }
-        index.add(4, b"junk");
-        index.add(5, &entry(&["junk", &policy(&["a"])]));
-        assert_eq!(find(&index, &["a", "b", ""], u64::MAX, 10), [5]);
+        index.add(50, b"junk");
+        assert!(find(&index, &["a", "b", ""], u64::MAX, 20).is_empty());
+
+        index.add(51, &entry(&["junk", &a]));
+        index.add(52, &entry(&[&policy(&["a"; 20])]));
+        // What opentdf-rs writes
+        index.add(
+            53,
+            &entry(&[&a.replace(r#""dissem":[]"#, r#""dissem":null"#)]),
+        );
+        assert_eq!(find(&index, &["a"], u64::MAX, 20), [53, 52, 51]);
     }
 }

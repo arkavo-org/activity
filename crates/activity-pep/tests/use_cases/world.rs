@@ -110,7 +110,8 @@ impl Zone {
         };
         let url = serve(ingest::router(writer, config).unwrap()).await;
 
-        let log = Arc::new(read::Log::open(&dir, &origin, key.clone()).unwrap());
+        let seen = root.join(format!("{name}-seen"));
+        let log = Arc::new(read::Log::open(&dir, &origin, key.clone(), &seen).unwrap());
         let keys = common::KeyServer::start("a", "b").await;
         let (issuer, audience) = (common::ISSUER.into(), common::AUDIENCE.into());
         let tokens = TokenVerifier::new(keys.url.clone(), issuer, audience).unwrap();

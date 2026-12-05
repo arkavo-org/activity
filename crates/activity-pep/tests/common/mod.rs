@@ -180,15 +180,17 @@ impl DecisionServer {
         let has = body["subject"]["properties"]["arkavo_entitlements"]
             .as_array()
             .unwrap();
-        let evaluations = body["evaluations"].as_array().unwrap().iter();
-        let decisions: Vec<_> = evaluations
-            .map(|e| {
-                let needs = &e["resource"]["properties"]["attribute_value_fqns"];
-                let needs = needs.as_array().unwrap();
-                assert!(!needs.is_empty());
-                json!({"decision": needs.iter().any(|a| has.contains(a))})
-            })
-            .collect();
+        let mut decisions = vec![];
+        for e in body["evaluations"].as_array().unwrap() {
+            let needs = &e["resource"]["properties"]["attribute_value_fqns"];
+            let needs = needs.as_array().unwrap();
+            let is_uri = |a: &serde_json::Value| a.as_str().unwrap().starts_with("https://");
+            // The platform refuses the whole request for these.
+            if needs.is_empty() || needs.len() > 20 || !needs.iter().all(is_uri) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+            }
+            decisions.push(json!({"decision": needs.iter().any(|a| has.contains(a))}));
+        }
         (StatusCode::OK, Json(json!({"evaluations": decisions})))
     }
 }

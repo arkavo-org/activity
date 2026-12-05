@@ -14,20 +14,21 @@ fn list(items: &[&str]) -> Vec<String> {
 #[tokio::test]
 async fn asks_once_per_distinct_set() {
     let server = DecisionServer::start().await;
-    let parts = [list(&["a", "b"]), list(&["c"]), list(&["a", "b"])];
+    let (a, b, c, x) = ("https://a", "https://b", "https://c", "https://x");
+    let parts = [list(&[a, b]), list(&[c]), list(&[a, b])];
     let decisions = server.decisions();
-    let allowed = decisions.may_read(&list(&["b", "x"]), &parts).await;
+    let allowed = decisions.may_read(&list(&[b, x]), &parts).await;
     assert_eq!(allowed.unwrap(), [true, false, true]);
 
     let expected = json!({
-        "subject": {"type": "identity", "id": "b", "properties": {
+        "subject": {"type": "identity", "id": b, "properties": {
             "iss": server.url,
-            "arkavo_entitlements": ["b", "x"],
+            "arkavo_entitlements": [b, x],
         }},
         "action": {"name": "read"},
         "evaluations": [
-            {"resource": {"type": "activity", "id": "0", "properties": {"attribute_value_fqns": ["a", "b"]}}},
-            {"resource": {"type": "activity", "id": "1", "properties": {"attribute_value_fqns": ["c"]}}},
+            {"resource": {"type": "activity", "id": "0", "properties": {"attribute_value_fqns": [a, b]}}},
+            {"resource": {"type": "activity", "id": "1", "properties": {"attribute_value_fqns": [c]}}},
         ],
         "options": {"evaluations_semantic": "execute_all"},
     });
@@ -48,6 +49,8 @@ async fn refuses_when_unsure() {
     let decisions = server.decisions();
     let parts = [list(&["a"]), list(&["b"])];
     let yes = json!({"decision": true});
+    // How the gateway answers when the platform didn't decide.
+    let missing = json!({"decision": false, "context": {"error": {"message": "no decision"}}});
     for (status, answer) in [
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -60,6 +63,7 @@ async fn refuses_when_unsure() {
             json!({"evaluations": [yes, {"decision": "true"}]}),
         ),
         (StatusCode::OK, json!({"evaluations": [yes, {}]})),
+        (StatusCode::OK, json!({"evaluations": [yes, missing]})),
         (StatusCode::OK, json!({})),
     ] {
         server.answer_with(status, answer.clone());
@@ -72,7 +76,7 @@ async fn refuses_when_unsure() {
 async fn reuses_its_token_until_its_refused() {
     let server = DecisionServer::start().await;
     let decisions = server.decisions();
-    let (person, parts) = (list(&["a"]), [list(&["a"])]);
+    let (person, parts) = (list(&["https://a"]), [list(&["https://a"])]);
     let tokens = || server.token_requests.load(Ordering::SeqCst);
     decisions.may_read(&person, &parts).await.unwrap();
     decisions.may_read(&person, &parts).await.unwrap();

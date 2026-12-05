@@ -16,7 +16,7 @@ Part kinds are `1` core (what happened) and `2` identity (who did it). `3` is re
 
 Each part must have an inline, encrypted binary payload.
 
-The [read service](reading.md) returns a part only to the readers in its TDF policy. `dataAttributes` must be a list of `{"attribute": "…"}`, with no other fields, and `dissem` must be empty. Nobody gets parts with any other policy.
+The [read service](reading.md) returns a part only to the readers in its TDF policy. `dataAttributes` must list 1 to 20 readers as `{"attribute": "https://arkavo.net/attr/log-reader/value/…"}`, with no other fields, and `dissem` must be empty. Nobody gets parts with any other policy.
 
 ## Envelope
 

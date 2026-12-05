@@ -41,8 +41,13 @@ impl Log {
     /// # Errors
     ///
     /// Returns an error if the log is corrupt or can't be read.
-    pub fn open(dir: &Path, origin: &str, key: MlDsa87NoteVerifier) -> Result<Self, LogError> {
-        let mut follower = Follower::new(dir, origin, key);
+    pub fn open(
+        dir: &Path,
+        origin: &str,
+        key: MlDsa87NoteVerifier,
+        seen: &Path,
+    ) -> Result<Self, LogError> {
+        let mut follower = Follower::open(dir, origin, key, seen)?;
         let mut index = Index::default();
         let checkpoint = follower.poll(|i, entry| index.add(i, entry))?;
         Ok(Self {
@@ -166,17 +171,19 @@ async fn activity(
         .with_log(move |log| log.page(&readers, before, limit))
         .await?;
 
-    // Parts without readers stay hidden.
+    // Parts that don't list the caller stay hidden.
     let mut parts: Vec<(u64, PartKind, Vec<String>)> = Vec::new();
     for (index, entry, _) in &page.entries {
         for (kind, part) in &entry.parts {
             let readers = policy::readers(part).unwrap_or_default();
-            if !readers.is_empty() {
+            if readers.iter().any(|r| pseudonyms.contains(r)) {
                 parts.push((*index, *kind, readers));
             }
         }
     }
     let readers: Vec<_> = parts.iter().map(|(.., readers)| readers.clone()).collect();
+    // Sending the rest would link the caller's months together in the authorization service's logs.
+    pseudonyms.retain(|p| readers.iter().any(|r| r.contains(p)));
     let allowed = service.decisions.may_read(&pseudonyms, &readers).await;
     let allowed = allowed.map_err(|e: Unavailable| error(StatusCode::SERVICE_UNAVAILABLE, e))?;
     let allowed: Vec<_> = parts

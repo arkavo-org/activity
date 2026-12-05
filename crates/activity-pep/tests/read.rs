@@ -99,7 +99,8 @@ impl World {
     async fn start(readers: &[&[String]]) -> Self {
         let dir = tempdir().unwrap();
         append(&dir, readers);
-        let log = read::Log::open(dir.path(), ORIGIN, signer().verifier()).unwrap();
+        let seen = dir.path().join("seen");
+        let log = read::Log::open(dir.path(), ORIGIN, signer().verifier(), &seen).unwrap();
         let log = Arc::new(log);
         let keys = KeyServer::start("a", "b").await;
         let tokens = TokenVerifier::new(keys.url.clone(), ISSUER.into(), AUDIENCE.into()).unwrap();
@@ -214,18 +215,41 @@ async fn hides_parts_the_caller_may_not_see() {
 }
 
 #[tokio::test]
-async fn sends_only_pseudonyms() {
-    let world = World::start(&[&[alice()]]).await;
+async fn an_entry_the_platform_refuses_doesnt_block_the_rest() {
+    let junk = [alice(), "junk".into()];
+    let others = (0..20).map(|i| format!("{OWNER}{i}"));
+    let crowd: Vec<_> = others.chain([alice()]).collect();
+    let world = World::start(&[&[alice()], &junk, &crowd, &[alice()]]).await;
+    let (status, page) = world.get("/v1/activity", &[alice()]).await;
+    assert_eq!((status, indexes(&page)), (200, vec![3, 0]));
+}
+
+#[tokio::test]
+async fn sends_only_the_pseudonyms_it_has_to() {
+    let for_both = [
+        (PartKind::Core, &[alice()][..]),
+        (PartKind::Identity, &[bob()]),
+    ];
+    let world = World::start(&[]).await;
+    let mut writer = LogWriter::open(world.dir.path(), ORIGIN, signer()).unwrap();
+    writer.append(&[entry(&for_both)]).unwrap();
+    world.log.refresh().unwrap();
+    let another_month = format!("{OWNER}{}", "c".repeat(32));
     let others = [
         "https://arkavo.ai/attr/tdf/value/create",
         "https://arkavo.net/attr/log-reader/value/audit-finra-us-2026-12",
     ];
-    let has = [others[0].into(), alice(), others[1].into()];
+    let has = [
+        others[0].into(),
+        another_month.clone(),
+        alice(),
+        others[1].into(),
+    ];
     let (_, page) = world.get("/v1/activity", &has).await;
     assert_eq!(indexes(&page), [0]);
     let requests = format!("{:?}", world.authz.requests.lock().unwrap());
     assert!(requests.contains(&alice()));
-    for private in [others[0], others[1], ALICE] {
+    for private in [others[0], others[1], ALICE, &another_month, &bob()] {
         assert!(!requests.contains(private), "{private}");
     }
 }

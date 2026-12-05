@@ -96,8 +96,16 @@ impl Decisions {
             *self.token.lock().await = None;
             return None;
         };
-        let decisions = answer["evaluations"].as_array()?.iter();
-        decisions.map(|d| d["decision"].as_bool()).collect()
+        // The gateway also answers `false` when there was no decision, but then it adds an error.
+        let decision = |d: &Value| {
+            let is_decided = d["context"]["error"].is_null();
+            d["decision"].as_bool().filter(|_| is_decided)
+        };
+        answer["evaluations"]
+            .as_array()?
+            .iter()
+            .map(decision)
+            .collect()
     }
 
     async fn token(&self) -> Option<String> {
