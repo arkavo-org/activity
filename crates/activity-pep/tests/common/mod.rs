@@ -1,13 +1,19 @@
-//! A stand-in for the identity service.
+//! Stand-ins for the identity and authorization services.
 #![allow(dead_code)]
 
-use axum::{Router, routing::get};
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+use activity_pep::decisions::{Decisions, DecisionsConfig};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 use ciborium::Value;
 use coset::{AsCborValue, CborSerializable, CoseKeyBuilder, CoseSign1Builder, HeaderBuilder, iana};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use std::sync::Arc;
+use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 pub const ISSUER: &str = "https://identity.arkavo.net";
@@ -100,5 +106,91 @@ impl KeyServer {
     pub async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
+    }
+}
+
+type Answer = (StatusCode, serde_json::Value);
+
+/// A stand-in for the authorization service, which also gives out the service's own tokens.
+#[derive(Clone, Default)]
+pub struct DecisionServer {
+    pub url: String,
+    /// Every request for decisions.
+    pub requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    pub token_requests: Arc<AtomicUsize>,
+    /// What to answer instead of real decisions.
+    pub answer: Arc<Mutex<Option<Answer>>>,
+}
+
+impl DecisionServer {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = Self {
+            url,
+            ..Self::default()
+        };
+        let router = Router::new()
+            .route("/oauth/token", post(Self::token))
+            .route("/access/v1/evaluations", post(Self::evaluations))
+            .with_state(server.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        server
+    }
+
+    pub fn decisions(&self) -> Decisions {
+        Decisions::new(DecisionsConfig {
+            url: self.url.clone(),
+            issuer: self.url.clone(),
+            client_id: "activity".into(),
+            client_secret: "secret".into(),
+        })
+        .unwrap()
+    }
+
+    pub fn answer_with(&self, status: StatusCode, body: serde_json::Value) {
+        *self.answer.lock().unwrap() = Some((status, body));
+    }
+
+    async fn token(
+        State(server): State<Self>,
+        headers: HeaderMap,
+        body: String,
+    ) -> Json<serde_json::Value> {
+        let credentials = BASE64_STANDARD.encode("activity:secret");
+        assert_eq!(headers["authorization"], format!("Basic {credentials}"));
+        assert_eq!(headers["content-type"], "application/x-www-form-urlencoded");
+        assert_eq!(body, "grant_type=client_credentials");
+        let n = server.token_requests.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"access_token": format!("token-{n}"), "expires_in": 3600}))
+    }
+
+    /// Allows a resource if the subject has any of its attributes.
+    async fn evaluations(
+        State(server): State<Self>,
+        headers: HeaderMap,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let token = headers["authorization"].to_str().unwrap();
+        assert!(token.starts_with("Bearer token-"));
+        server.requests.lock().unwrap().push(body.clone());
+        if let Some(answer) = server.answer.lock().unwrap().clone() {
+            return (answer.0, Json(answer.1));
+        }
+        let has = body["subject"]["properties"]["arkavo_entitlements"]
+            .as_array()
+            .unwrap();
+        let mut decisions = vec![];
+        for e in body["evaluations"].as_array().unwrap() {
+            let needs = &e["resource"]["properties"]["attribute_value_fqns"];
+            let needs = needs.as_array().unwrap();
+            let is_uri = |a: &serde_json::Value| a.as_str().unwrap().starts_with("https://");
+            // The platform refuses the whole request for these.
+            if needs.is_empty() || needs.len() > 20 || !needs.iter().all(is_uri) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+            }
+            decisions.push(json!({"decision": needs.iter().any(|a| has.contains(a))}));
+        }
+        (StatusCode::OK, Json(json!({"evaluations": decisions})))
     }
 }

@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../activity-log/tests/common/mod.rs"]
+mod common;
+
+use activity_core::entry::{Entry, PartKind};
 use activity_core::note::MlDsa87NoteSigner;
 use activity_log::LogWriter;
 use signed_note::KeyName;
@@ -14,7 +18,7 @@ fn signer() -> MlDsa87NoteSigner {
 }
 
 fn append(dir: &TempDir, n: u64, tag: &str) {
-    let entries: Vec<_> = (0..n).map(|i| format!("{tag}-{i}").into_bytes()).collect();
+    let entries = common::batch(n as usize, tag);
     let mut writer = LogWriter::open(dir.path(), ORIGIN, signer()).unwrap();
     writer.append(&entries).unwrap();
 }
@@ -88,6 +92,20 @@ fn detects_a_log_that_shrank() {
         &shorter,
         &["consistency", "--old", newest.to_str().unwrap()]
     ));
+}
+
+#[test]
+fn detects_a_missing_part() {
+    let dir = tempdir().unwrap();
+    append(&dir, 1, "a");
+    assert!(run(&dir, &["inclusion", "--index", "0"]));
+    let mut entry = Entry::decode(&common::batch(1, "a")[0]).unwrap();
+    entry.parts.remove(&PartKind::Identity);
+    let bytes = entry.encode();
+    let bundle = [&(bytes.len() as u16).to_be_bytes()[..], &bytes].concat();
+    fs::write(dir.path().join("tile/entries/000.p/1"), bundle).unwrap();
+    assert!(!run(&dir, &["log"]));
+    assert!(!run(&dir, &["inclusion", "--index", "0"]));
 }
 
 #[test]

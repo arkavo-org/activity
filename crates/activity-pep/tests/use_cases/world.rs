@@ -1,10 +1,12 @@
 //! The services, and the stand-ins for the ones that don't exist yet.
 
-use crate::tdf;
+use crate::{common, tdf};
 use activity_core::entry::{Entry, Envelope, PartKind, PartRef};
 use activity_core::note::{MlDsa87NoteSigner, MlDsa87NoteVerifier};
 use activity_core::verify::verify_inclusion;
 use activity_log::{DirTiles, LogWriter, ingest, read_checkpoint, read_entry, replay};
+use activity_pep::{read, token::TokenVerifier};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use getrandom::SysRng;
 use getrandom::rand_core::TryRng;
 use ml_dsa::{MlDsa87, SigningKey};
@@ -13,6 +15,7 @@ use serde_json::Value;
 use signed_note::KeyName;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tlog_core::inclusion_proof;
 use tlog_tiles::TileHashReader;
@@ -80,6 +83,10 @@ pub struct Zone {
     pub url: String,
     pub key: MlDsa87NoteVerifier,
     pub app_keys: PathBuf,
+    log: Arc<read::Log>,
+    /// Where the read service listens.
+    read_url: String,
+    _keys: common::KeyServer,
 }
 
 impl Zone {
@@ -101,13 +108,23 @@ impl Zone {
             app_keys: app_keys.clone(),
             refuse_identity,
         };
-        let router = ingest::router(writer, config).unwrap();
+        let url = serve(ingest::router(writer, config).unwrap()).await;
+
+        let seen = root.join(format!("{name}-seen"));
+        let log = Arc::new(read::Log::open(&dir, &origin, key.clone(), &seen).unwrap());
+        let keys = common::KeyServer::start("a", "b").await;
+        let (issuer, audience) = (common::ISSUER.into(), common::AUDIENCE.into());
+        let tokens = TokenVerifier::new(keys.url.clone(), issuer, audience).unwrap();
+        let decisions = common::DecisionServer::start().await.decisions();
         Self {
             dir,
             origin,
-            url: serve(router).await,
+            url,
             key,
             app_keys,
+            read_url: serve(read::router(log.clone(), tokens, decisions)).await,
+            log,
+            _keys: keys,
         }
     }
 
@@ -122,27 +139,54 @@ impl Zone {
         entry
     }
 
-    /// SKETCH of the read service: what a person with these entitlements sees.
-    pub fn read(&self, kas: &Kas, entitlements: &[String]) -> Vec<Seen> {
-        let mut size = 0;
-        replay(&self.dir, &self.origin, &self.key, |_, _| size += 1).unwrap();
-        (0..size)
-            .filter_map(|index| {
-                let entry = Entry::decode(&self.proven_entry(index)).unwrap();
-                let envelope = entry.envelope().unwrap();
-                let open = |kind| {
-                    let data = kas.open_part(entry.parts.get(&kind)?, entitlements)?;
-                    Some(check_part(&data, &envelope.parts[&kind]))
-                };
-                let (core, identity) = (open(PartKind::Core), open(PartKind::Identity));
-                (core.is_some() || identity.is_some()).then_some(Seen {
-                    index,
-                    core,
-                    identity,
-                })
+    /// What a person with these pseudonyms sees, oldest first. This uses the real read service.
+    pub async fn read(&self, kas: &Kas, pseudonyms: &[String]) -> Vec<Seen> {
+        self.log.refresh().unwrap(); // activity-readd does this every second
+        let mut claims = common::claims(common::ALICE, now().cast_signed());
+        let entitlements = pseudonyms.iter().cloned().map(ciborium::Value::from);
+        let entitlements = ciborium::Value::Array(entitlements.collect());
+        claims.push(("arkavo_entitlements".into(), entitlements));
+        let response = reqwest::Client::new()
+            .get(format!("{}/v1/activity?limit=100", self.read_url))
+            .bearer_auth(common::mint("a", claims))
+            .send()
+            .await
+            .unwrap();
+        let page: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        let entries = page["entries"].as_array().unwrap().iter().rev();
+        entries
+            .map(|e| {
+                let entry = BASE64_STANDARD.decode(e["entry"].as_str().unwrap());
+                let index = e["index"].as_u64().unwrap();
+                see(kas, index, &entry.unwrap(), pseudonyms).unwrap()
             })
             .collect()
     }
+
+    /// STAND-IN for auditor access, which the read service doesn't have yet.
+    pub fn read_as_auditor(&self, kas: &Kas, entitlements: &[String]) -> Vec<Seen> {
+        let mut size = 0;
+        replay(&self.dir, &self.origin, &self.key, |_, _| size += 1).unwrap();
+        (0..size)
+            .filter_map(|index| see(kas, index, &self.proven_entry(index), entitlements))
+            .collect()
+    }
+}
+
+/// Decrypts the parts of an entry that someone may read, if there are any.
+fn see(kas: &Kas, index: u64, entry: &[u8], entitlements: &[String]) -> Option<Seen> {
+    let entry = Entry::decode(entry).unwrap();
+    let envelope = entry.envelope().unwrap();
+    let open = |kind| {
+        let data = kas.open_part(entry.parts.get(&kind)?, entitlements)?;
+        Some(check_part(&data, &envelope.parts[&kind]))
+    };
+    let (core, identity) = (open(PartKind::Core), open(PartKind::Identity));
+    (core.is_some() || identity.is_some()).then_some(Seen {
+        index,
+        core,
+        identity,
+    })
 }
 
 /// Checks a decrypted part against what its producer signed, and returns the record.

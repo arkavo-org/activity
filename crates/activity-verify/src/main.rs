@@ -1,5 +1,6 @@
 //! Checks an activity log on disk.
 
+use activity_core::entry::Entry;
 use activity_core::note::{MlDsa87NoteVerifier, open_signed_checkpoint};
 use activity_core::verify::{verify_consistency, verify_inclusion};
 use activity_log::{DirTiles, read_checkpoint, read_entry, replay};
@@ -73,6 +74,7 @@ fn run(command: Command) -> Result<u64, Box<dyn Error>> {
         }
         Command::Inclusion { index, .. } => {
             let entry = read_entry(&log.dir, &checkpoint, *index)?;
+            Entry::decode(&entry)?.check_complete()?;
             let proof = inclusion_proof(size, *index, &hashes)?;
             verify_inclusion(&checkpoint, *index, &entry, &proof)?;
         }

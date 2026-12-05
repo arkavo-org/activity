@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use activity_core::entry::{Entry, PartKind};
 use activity_core::note::MlDsa87NoteSigner;
 use activity_log::{LogWriter, ingest, replay};
@@ -41,12 +43,7 @@ fn signed_by(producer: &str, seed: u8, seq: u64) -> Vec<u8> {
 }
 
 fn build(producer: &str, seed: u8, seq: u64, kinds: &[PartKind]) -> Vec<u8> {
-    let hex = include_str!("../../activity-core/testdata/entry-v1.hex").trim();
-    let vector: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
-    let mut vector = Entry::decode(&vector).unwrap();
+    let mut vector = common::vector();
     let mut envelope = vector.envelope().unwrap();
     envelope.producer_id = producer.into();
     envelope.producer_seq = seq;

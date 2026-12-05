@@ -36,13 +36,27 @@ cargo run --bin activity-pepd -- \
 
 Nothing but the publishing service and the KASes should be able to reach `activity-logd`.
 
+## Let people read their activity
+
+`activity-readd` lets people [read their own entries](docs/reading.md). It runs on the same machine as the log.
+
+```sh
+cargo run --bin activity-readd -- \
+  --dir log --origin activity.arkavo.net/test --vkey '<log key>' \
+  --client-id '<client ID>' --client-secret-file client.secret --seen newest-checkpoint
+```
+
+The client ID and secret are this service's sign-in at `identity.arkavo.net`. The service listens on `127.0.0.1:8602` and has no TLS. If entries it already checked are changed or removed, it stops and won't start again. It remembers what it checked in the `--seen` file, so delete that file if you recreate a test log.
+
+**This won't return anything yet.** It needs [authnz-rs#172](https://github.com/arkavo-org/authnz-rs/issues/172) and [arkavo-rs#175](https://github.com/arkavo-org/arkavo-rs/issues/175).
+
 ## Try the use cases
 
 ```sh
 cargo test -p activity-pep --test use_cases -- --nocapture
 ```
 
-This runs app publishing, streaming, FINRA records, EU evidence, C2PA capture, tampering and erasure end to end on your machine. The log, publishing service, signatures and encryption are real. Sign-in, the authorization rules and the KAS are stand-ins. It doesn't cover independent key holders, key destruction, legal holds, re-wrapping, witnesses or owner tags.
+This runs app publishing, streaming, FINRA records, EU evidence, C2PA capture, tampering and erasure end to end on your machine. The log, publishing service, read service, signatures and encryption are real. Sign-in, the authorization rules, the KAS and auditors' access are stand-ins. It doesn't cover independent key holders, key destruction, legal holds, re-wrapping, witnesses or owner tags.
 
 ## Verify the log
 

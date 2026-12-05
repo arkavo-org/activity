@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 activity-core.workspace = true
+activity-log.workspace = true
 axum.workspace = true
 base64.workspace = true
 ciborium.workspace = true
@@ -24,10 +25,11 @@ serde.workspace = true
 serde_json.workspace = true
 signed_note.workspace = true
 thiserror.workspace = true
+tlog_core.workspace = true
+tlog_tiles.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-activity-log.workspace = true
 getrandom.workspace = true
 hmac = "0.13"
 ml-dsa.workspace = true
@@ -36,6 +38,5 @@ opentdf-crypto = { version = "0.25", default-features = false, features = ["mlke
 opentdf-kas = { version = "0.25", default-features = false, features = ["mlkem"] }
 sha2.workspace = true
 tempfile.workspace = true
-tlog_core.workspace = true
-tlog_tiles.workspace = true
+tlog_checkpoint.workspace = true
 tower.workspace = true

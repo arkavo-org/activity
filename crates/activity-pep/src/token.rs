@@ -57,16 +57,11 @@ impl TokenVerifier {
     ///
     /// Returns an error if the HTTP client can't start.
     pub fn new(keys_url: String, issuer: String, audience: String) -> Result<Self, reqwest::Error> {
-        let http = Client::builder()
-            .https_only(!is_local(&keys_url))
-            .redirect(redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()?;
         Ok(Self {
+            http: http_client(&keys_url)?,
             keys_url,
             issuer,
             audience,
-            http,
             keys: RwLock::default(),
             last_fetch: Mutex::default(),
         })
@@ -177,6 +172,15 @@ fn is_uuid(id: &str) -> bool {
     let groups: Vec<&str> = id.split('-').collect();
     groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
         && groups.concat().bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A client for calling `url`. It requires https, unless `url` is on this machine.
+pub(crate) fn http_client(url: &str) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .https_only(!is_local(url))
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
 }
 
 fn is_local(url: &str) -> bool {

@@ -1,13 +1,13 @@
-use crate::LogError;
 use crate::tiles::{read_bundle_entry, read_hash_tile, visit_bundle};
+use crate::{LogError, leaf_hash};
 use activity_core::note::{MlDsa87NoteVerifier, open_signed_checkpoint};
 use std::collections::BTreeMap;
 use std::{fs, path::Path};
 use tlog_checkpoint::CheckpointText;
-use tlog_core::{EMPTY_HASH, HASH_SIZE, Hash, node_hash, record_hash};
+use tlog_core::{EMPTY_HASH, HASH_SIZE, Hash, node_hash};
 use tlog_tiles::TlogTile;
 
-const BUNDLE_LEN: u64 = TlogTile::FULL_WIDTH as u64;
+pub(crate) const BUNDLE_LEN: u64 = TlogTile::FULL_WIDTH as u64;
 
 /// Reads the log's current checkpoint and checks its signature.
 ///
@@ -45,8 +45,46 @@ pub fn read_entry(
     )
 }
 
-fn bundle_width(checkpoint: &CheckpointText, n: u64) -> u32 {
+pub(crate) fn bundle_width(checkpoint: &CheckpointText, n: u64) -> u32 {
     (checkpoint.size() - n * BUNDLE_LEN).min(BUNDLE_LEN) as u32
+}
+
+/// Computes the tree's root hash one entry at a time.
+#[derive(Clone, Default)]
+pub(crate) struct Subtrees {
+    size: u64,
+    /// Roots of the complete subtrees so far, largest first.
+    roots: Vec<Hash>,
+}
+
+impl Subtrees {
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Adds an entry's hash. `f` gets the height and hash of each tree node this completes.
+    pub(crate) fn push(
+        &mut self,
+        mut hash: Hash,
+        mut f: impl FnMut(u32, Hash) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        self.size += 1;
+        f(0, hash)?;
+        for height in 1..=self.size.trailing_zeros() {
+            let left = self.roots.pop().ok_or(LogError::Corrupt("tree shape"))?;
+            hash = node_hash(left, hash);
+            f(height, hash)?;
+        }
+        self.roots.push(hash);
+        Ok(())
+    }
+
+    pub(crate) fn root(&self) -> Hash {
+        let roots = self.roots.iter().copied().rev();
+        roots
+            .reduce(|right, left| node_hash(left, right))
+            .unwrap_or(EMPTY_HASH)
+    }
 }
 
 /// Reads every entry and checks that they match the signed checkpoint and all the hash tiles.
@@ -65,8 +103,7 @@ pub fn replay(
 ) -> Result<CheckpointText, LogError> {
     let checkpoint = read_checkpoint(dir, origin, verifier)?;
 
-    // Roots of the complete subtrees so far, largest first.
-    let mut subtrees: Vec<Hash> = Vec::new();
+    let mut subtrees = Subtrees::default();
     // The hashes of the newest tile at each level, until it's full.
     let mut tiles: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     let check_tile = |level, n, hashes: &[u8]| {
@@ -84,12 +121,7 @@ pub fn replay(
         visit_bundle(dir, n, width, |offset, entry| {
             let index = base + u64::from(offset);
             f(index, entry);
-            let mut hash = record_hash(entry);
-            for height in 0..=(index + 1).trailing_zeros() {
-                if height > 0 {
-                    let left = subtrees.pop().ok_or(LogError::Corrupt("tree shape"))?;
-                    hash = node_hash(left, hash);
-                }
+            subtrees.push(leaf_hash(entry)?, |height, hash| {
                 if height % u32::from(TlogTile::HEIGHT) == 0 {
                     let level = (height / u32::from(TlogTile::HEIGHT)) as u8;
                     let tile = tiles.entry(level).or_default();
@@ -99,18 +131,12 @@ pub fn replay(
                         tile.clear();
                     }
                 }
-            }
-            subtrees.push(hash);
-            Ok(())
+                Ok(())
+            })
         })?;
     }
 
-    let root = subtrees
-        .into_iter()
-        .rev()
-        .reduce(|right, left| node_hash(left, right))
-        .unwrap_or(EMPTY_HASH);
-    if root != *checkpoint.hash() {
+    if subtrees.root() != *checkpoint.hash() {
         return Err(LogError::Corrupt("entries don't match the checkpoint"));
     }
     for (level, tile) in tiles.iter().filter(|(_, tile)| !tile.is_empty()) {
