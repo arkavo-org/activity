@@ -10,6 +10,7 @@ dependencies = [
  "ciborium",
  "getrandom 0.4.3",
  "ml-dsa",
+ "opentdf-protocol",
  "sha2 0.11.3",
  "signature 3.0.0",
  "signed_note",
@@ -54,6 +55,7 @@ dependencies = [
  "opentdf",
  "opentdf-crypto",
  "opentdf-kas",
+ "opentdf-protocol",
  "p256",
  "reqwest 0.13.5",
  "rusqlite",
@@ -1518,14 +1520,13 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opentdf"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a661b4fb014d087124d4bd66852d84ef894961f5fe5ba89d23375d950dba4d8b"
+checksum = "1451d3949090dd13ee2eb0c8519ffb8b08b18b2257280ae2c76abfcee5cb164e"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
  "base64 0.22.1",
- "ciborium",
  "curve25519-dalek",
  "ed25519-dalek",
  "jsonwebtoken",
@@ -1549,9 +1550,9 @@ dependencies = [
 
 [[package]]
 name = "opentdf-crypto"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39985306e9b83c2098d39b4345801c273443fcb1466abacb8832cd59424603d4"
+checksum = "1b44a84d796fdb5529415e5f129f44732b739fb29281610a595d65887efa8121"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1579,9 +1580,9 @@ dependencies = [
 
 [[package]]
 name = "opentdf-kas"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea25d1b7fe0c304287962de602a7a34a56284162e09d5232273d566791ee07d5"
+checksum = "a5fa0280a11687c89ca14872369668b64d61afa1ffe185a07149c17271a7a987"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1601,11 +1602,12 @@ dependencies = [
 
 [[package]]
 name = "opentdf-protocol"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "176b91ec38b5aa62e5ac938734c42266ef12b81a7c0281f6ede0e18bce0d5f9b"
+checksum = "5e54c7f27cbf6d487c2787702a9a133e190e1a59a64a25daada84c768f32e386"
 dependencies = [
  "base64 0.22.1",
+ "ciborium",
  "serde",
  "serde_json",
  "thiserror",
