@@ -1,8 +1,8 @@
 //! Runs the activity log's use cases end to end. To see each check, use `--nocapture`.
 //!
-//! The log, publishing service, signatures, encryption and proofs are real. Sign-in, the
-//! authorization rules and the KAS are stand-ins, and the read service is a sketch. So checks of who
-//! can read what test the design, not the real services.
+//! The log, publishing service, read service, signatures, encryption and proofs are real. Sign-in,
+//! the authorization rules, the KAS and auditors' access are stand-ins. So checks of who can read
+//! what partly test the design, not the real services.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../common/mod.rs"]
@@ -124,12 +124,15 @@ async fn use_cases() {
         "the app publishes the entry",
         app.publish(entry).await == 200,
     );
-    let seen = eu.read(&kas, &alice);
+    let seen = eu.read(&kas, &alice).await;
     check(
         "the creator reads it back",
         cores(&seen) == [stream.as_slice()],
     );
-    check("someone else sees nothing", eu.read(&kas, &bob).is_empty());
+    check(
+        "someone else sees nothing",
+        eu.read(&kas, &bob).await.is_empty(),
+    );
 
     println!("\n2. Streaming (EU): viewers open the stream");
     let subscriber = ["https://arkavo.net/attr/subscription/value/alice".to_owned()];
@@ -146,7 +149,7 @@ async fn use_cases() {
         "a non-subscriber is refused",
         stranger.await == Err("denied"),
     );
-    let seen = eu.read(&kas, &alice);
+    let seen = eu.read(&kas, &alice).await;
     let expected: [&[u8]; 2] = [b"key released", b"denied"];
     check(
         "the creator sees both attempts",
@@ -167,11 +170,11 @@ async fn use_cases() {
     opened.await.unwrap();
     check("next month has a new pseudonym", alice != next);
     let both = [alice.clone(), next.clone()].concat();
-    let count = |who: &[String]| eu.read(&kas, who).len();
-    check(
-        "a token for both months reads both",
-        (count(&alice), count(&next), count(&both)) == (3, 1, 4),
-    );
+    let mut counts = vec![];
+    for who in [&alice[..], &next, &both] {
+        counts.push(eu.read(&kas, who).await.len());
+    }
+    check("a token for both months reads both", counts == [3, 1, 4]);
 
     println!("\n3. FINRA records (US): an employee opens a firm's record");
     let firm = [sign_in.owner("firm", THIS_MONTH)];
@@ -187,17 +190,17 @@ async fn use_cases() {
     };
     check(
         "the firm sees who opened it",
-        sees_who(us.read(&kas, &firm)),
+        sees_who(us.read(&kas, &firm).await),
     );
     check(
         "so does the auditor for that month",
-        sees_who(us.read(&kas, &auditor)),
+        sees_who(us.read_as_auditor(&kas, &auditor)),
     );
     check(
         "another month's auditor doesn't",
-        us.read(&kas, &other_auditor).is_empty(),
+        us.read_as_auditor(&kas, &other_auditor).is_empty(),
     );
-    check("another firm doesn't", us.read(&kas, &bob).is_empty());
+    check("another firm doesn't", us.read(&kas, &bob).await.is_empty());
     let part = (
         Core,
         b"an auditor read your entries".as_slice(),
@@ -206,7 +209,7 @@ async fn use_cases() {
     pep.log(&us, "audit.access", &kas_key, &[part])
         .await
         .unwrap();
-    let seen = us.read(&kas, &firm);
+    let seen = us.read(&kas, &firm).await;
     check(
         "the firm can read an 'auditor looked' entry (written by hand here)",
         seen.len() == 2,
@@ -221,12 +224,12 @@ async fn use_cases() {
         .producer
         .log(&eu, "eu-evidence", &kas_key, &[part])
         .await;
-    let found = eu.read(&kas, &court);
+    let found = eu.read_as_auditor(&kas, &court);
     let only_that = found.len() == 1 && Ok(found[0].index) == logged;
     check("a German court reads that entry and no other", only_that);
     check(
         "a French court reads nothing",
-        eu.read(&kas, &other_court).is_empty(),
+        eu.read_as_auditor(&kas, &other_court).is_empty(),
     );
     let name = (Identity, b"alice".as_slice(), readers.as_slice());
     let refused = kas
@@ -242,7 +245,7 @@ async fn use_cases() {
     let part = (Core, b"signature valid".as_slice(), alice.as_slice());
     let logged = camera.log(&us, "c2pa-capture", &kas_key, &[part]).await;
     check("the capture is logged", logged.is_ok());
-    let public = us.read(&kas, &[]);
+    let public = us.read(&kas, &[]).await;
     check("the public can read nothing", public.is_empty());
     // Checks the inclusion proof, without decrypting anything.
     let entry = us.proven_entry(logged.unwrap());
@@ -295,7 +298,7 @@ async fn use_cases() {
     let after = [sign_in.owner("alice", THIS_MONTH)];
     check(
         "their new pseudonym opens none of the old entries",
-        eu.read(&kas, &after).is_empty(),
+        eu.read(&kas, &after).await.is_empty(),
     );
     let intact = replay(&eu.dir, &eu.origin, &eu.key, |_, _| ());
     check("the log still verifies", intact.is_ok());

@@ -10,6 +10,10 @@ Performance measurements for `activity-core`, `activity-log`, and `activity-veri
 
 ---
 
+**These numbers are from before the log hashed only the envelope and signature.** Reading and writing now also check each entry's parts. In a later comparison, `replay` of 4,096 entries went from 16 ms to 45 ms, and adding one entry took about 2.5 ms longer.
+
+---
+
 ## Summary of Optimizations (`perf` branch vs `730101b`)
 
 | Benchmark | Baseline (`730101b`) | Optimized (`perf`) | Improvement |
