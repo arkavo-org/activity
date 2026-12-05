@@ -1,10 +1,12 @@
 //! A single-writer, append-only activity log stored as C2SP tiles on disk.
 
+mod follow;
 pub mod ingest;
 mod replay;
 mod tiles;
 mod writer;
 
+pub use follow::Follower;
 pub use replay::{read_checkpoint, read_entry, replay};
 pub use tiles::DirTiles;
 pub use writer::LogWriter;
