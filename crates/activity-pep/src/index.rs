@@ -1,0 +1,115 @@
+//! Which entries each reader is listed on.
+
+use crate::policy;
+use activity_core::entry::Entry;
+use std::collections::HashMap;
+
+/// Finds the entries that list a reader. It only uses what anyone can read in an entry.
+#[derive(Default)]
+pub struct Index {
+    /// Each reader's entries, oldest first.
+    entries: HashMap<String, Vec<u64>>,
+}
+
+impl Index {
+    /// Adds the next entry. Parts with policies it can't read have no readers.
+    pub fn add(&mut self, index: u64, entry: &[u8]) {
+        let parts = Entry::decode(entry).map(|e| e.parts).unwrap_or_default();
+        for reader in parts.values().filter_map(|p| policy::readers(p)).flatten() {
+            let entries = self.entries.entry(reader).or_default();
+            if entries.last() != Some(&index) {
+                entries.push(index);
+            }
+        }
+    }
+
+    /// Returns up to `limit` entries before `before` that list any of `readers`, newest first.
+    #[must_use]
+    pub fn find(&self, readers: &[String], before: u64, limit: usize) -> Vec<u64> {
+        let mut found: Vec<u64> = readers
+            .iter()
+            .filter_map(|reader| self.entries.get(reader))
+            .flat_map(|entries| {
+                let end = entries.partition_point(|&index| index < before);
+                entries[..end].iter().rev().take(limit).copied()
+            })
+            .collect();
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        found.dedup();
+        found.truncate(limit);
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use activity_core::entry::{Entry, PartKind};
+    use ciborium::Value;
+    use std::collections::BTreeMap;
+
+    fn tdf(policy: &str) -> Vec<u8> {
+        let nest = |key: u64, value| Value::Map(vec![(key.into(), value)]);
+        let policy = policy.as_bytes().to_vec().into();
+        let mut out = Vec::new();
+        ciborium::into_writer(&nest(4, nest(1, nest(5, policy))), &mut out).unwrap();
+        out
+    }
+
+    fn policy(readers: &[&str]) -> String {
+        let attributes: Vec<_> = readers
+            .iter()
+            .map(|r| format!(r#"{{"attribute":"{r}"}}"#))
+            .collect();
+        let attributes = attributes.join(",");
+        format!(r#"{{"uuid":"1","body":{{"dataAttributes":[{attributes}],"dissem":[]}}}}"#)
+    }
+
+    fn entry(policies: &[&str]) -> Vec<u8> {
+        let kinds = [PartKind::Core, PartKind::Identity];
+        let parts: BTreeMap<_, _> = kinds
+            .into_iter()
+            .zip(policies.iter().map(|p| tdf(p)))
+            .collect();
+        let entry = Entry {
+            envelope_bytes: vec![],
+            signature: vec![],
+            parts,
+        };
+        entry.encode()
+    }
+
+    fn find(index: &Index, readers: &[&str], before: u64, limit: usize) -> Vec<u64> {
+        let readers: Vec<_> = readers.iter().map(|&r| r.to_owned()).collect();
+        index.find(&readers, before, limit)
+    }
+
+    #[test]
+    fn finds_newest_first() {
+        let mut index = Index::default();
+        for (i, core) in (0..).zip([&["a"][..], &["c"], &["a", "b"], &["b"], &["a"]]) {
+            // `a` is listed on both parts of entries it can read, which must not repeat them.
+            let identity = if core.contains(&"a") { &["a"] } else { &["c"] };
+            index.add(i, &entry(&[&policy(core), &policy(identity)]));
+        }
+        assert_eq!(find(&index, &["a", "b"], 4, 2), [3, 2]);
+        assert_eq!(find(&index, &["a", "b"], 2, 2), [0]);
+        assert_eq!(find(&index, &["b", "a"], u64::MAX, 10), [4, 3, 2, 0]);
+        assert!(find(&index, &["d"], u64::MAX, 10).is_empty());
+        assert!(find(&index, &[], u64::MAX, 10).is_empty());
+    }
+
+    #[test]
+    fn skips_policies_it_cant_read() {
+        let repeated = r#"{"uuid":"1","body":{"dataAttributes":[{"attribute":"a"}],"dissem":[]},
+            "body":{"dataAttributes":[{"attribute":"b"}],"dissem":[]}}"#;
+        let shared = r#"{"uuid":"1","body":{"dataAttributes":[{"attribute":"a"}],"dissem":["x"]}}"#;
+        let mut index = Index::default();
+        for (i, policy) in (0..).zip([policy(&[]).as_str(), "junk", repeated, shared]) {
+            index.add(i, &entry(&[policy]));
+        }
+        index.add(4, b"junk");
+        index.add(5, &entry(&["junk", &policy(&["a"])]));
+        assert_eq!(find(&index, &["a", "b", ""], u64::MAX, 10), [5]);
+    }
+}

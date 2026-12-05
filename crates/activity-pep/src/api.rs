@@ -1,5 +1,6 @@
 //! HTTP API for apps.
 
+use crate::policy;
 use crate::registry::{Registry, RegistryError};
 use crate::token::{Person, TokenError, TokenVerifier};
 use activity_core::app::{self, OWNER, PUBLISHED};
@@ -12,7 +13,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use signed_note::NoteVerifier;
 use std::collections::HashMap;
@@ -201,36 +201,10 @@ impl Service {
     }
 }
 
-/// Whether a TDF's policy names nobody else. Fields this doesn't know are refused, because the KAS
-/// ignores case and merges repeated keys.
+/// Whether a TDF's policy names nobody else.
 fn names_only(person: &Person, tdf: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Policy {
-        #[serde(rename = "uuid")]
-        _uuid: IgnoredAny,
-        body: Body,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    struct Body {
-        data_attributes: Vec<Attribute>,
-        dissem: Vec<IgnoredAny>,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Attribute {
-        attribute: String,
-    }
-    let is_own = |a: &Attribute| {
-        a.attribute.starts_with(OWNER) && person.entitlements.contains(&a.attribute)
-    };
-    activity_core::tdf::policy(tdf)
-        .and_then(|policy| serde_json::from_slice::<Policy>(&policy).ok())
-        .is_some_and(|p| {
-            let attributes = &p.body.data_attributes;
-            attributes.len() <= 1 && attributes.iter().all(is_own) && p.body.dissem.is_empty()
-        })
+    let is_own = |a: &String| a.starts_with(OWNER) && person.entitlements.contains(a);
+    policy::readers(tdf).is_some_and(|readers| readers.len() <= 1 && readers.iter().all(is_own))
 }
 
 fn error(status: StatusCode, message: impl ToString) -> Response {
