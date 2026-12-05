@@ -42,8 +42,23 @@ impl TileReader for DirTiles {
 /// Reads the first `width` hashes of a tile.
 pub(crate) fn read_hash_tile(dir: &Path, level: u8, n: u64, width: u32) -> io::Result<Vec<u8>> {
     let path = |width| TlogTile::new(level, n, width, None).path();
-    let mut data = read_tile(dir, &path(width), &path(TlogTile::FULL_WIDTH))?;
-    data.truncate(width as usize * HASH_SIZE);
+    let expected_partial = width as usize * HASH_SIZE;
+    let expected_full = TlogTile::FULL_WIDTH as usize * HASH_SIZE;
+    let (mut data, expected) = match fs::read(dir.join(path(width))) {
+        Ok(data) => (data, expected_partial),
+        Err(e) if e.kind() == ErrorKind::NotFound && width < TlogTile::FULL_WIDTH => (
+            fs::read(dir.join(path(TlogTile::FULL_WIDTH)))?,
+            expected_full,
+        ),
+        Err(e) => return Err(e),
+    };
+    if data.len() != expected {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "unexpected hash tile length",
+        ));
+    }
+    data.truncate(expected_partial);
     Ok(data)
 }
 

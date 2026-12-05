@@ -255,6 +255,29 @@ async fn sends_only_the_pseudonyms_it_has_to() {
 }
 
 #[tokio::test]
+async fn never_links_two_months_in_one_authz_request() {
+    let month1 = format!("{OWNER}{}", "1".repeat(32));
+    let month2 = format!("{OWNER}{}", "2".repeat(32));
+    let world = World::start(&[std::slice::from_ref(&month1), std::slice::from_ref(&month2)]).await;
+    let (status, page) = world.get("/v1/activity", &[month1, month2]).await;
+    assert_eq!(status, 200);
+    assert_eq!(indexes(&page), [1, 0]);
+
+    let requests = world.authz.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for req in requests.iter() {
+        let entitlements = req["subject"]["properties"]["arkavo_entitlements"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            entitlements.len(),
+            1,
+            "must send one pseudonym per request: {req}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn never_returns_changed_entries() {
     let world = World::start(&[&[alice()]]).await;
     let bundle = world.dir.path().join("tile/entries/000.p/1");
@@ -348,10 +371,25 @@ async fn proves_the_log_only_grew() {
 #[tokio::test]
 async fn needs_a_valid_token() {
     let world = World::start(&[&[alice()]]).await;
-    for path in ["/v1/activity", "/v1/consistency?from=1"] {
+    for path in [
+        "/v1/activity",
+        "/v1/activity?limit=abc",
+        "/v1/consistency?from=1",
+        "/v1/consistency",
+        "/v1/consistency?from=abc",
+    ] {
         assert_eq!(world.get_with(path, "").await.0, 401, "{path}");
         let expired = mint("a", claims(ALICE, 0));
         assert_eq!(world.get_with(path, &expired).await.0, 401, "{path}");
+    }
+    for bad in [
+        "/v1/activity?limit=abc",
+        "/v1/consistency",
+        "/v1/consistency?from=abc",
+    ] {
+        let (status, body) = world.get(bad, &[alice()]).await;
+        assert_eq!(status, 400, "{bad}");
+        assert!(body["error"].is_string(), "{bad}: {body}");
     }
 }
 

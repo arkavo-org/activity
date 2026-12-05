@@ -619,6 +619,14 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tdf_with_trailing_bytes() {
+        let mut bytes = to_bytes(&tdf_value(10, true));
+        bytes.push(0);
+        assert!(tdf::digests(&bytes).is_err());
+        assert!(tdf::policy(&bytes).is_none());
+    }
+
+    #[test]
     fn rejects_non_canonical_bytes() {
         let mut trailing = entry(10, 10).encode();
         trailing.push(0);

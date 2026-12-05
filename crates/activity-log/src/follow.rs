@@ -72,6 +72,21 @@ impl Follower {
         if checkpoint.size() < old_size.max(earlier) {
             return Err(LogError::Corrupt("entries were removed"));
         }
+        if checkpoint.size() == old_size {
+            if self.subtrees.root() != *checkpoint.hash() {
+                return Err(LogError::Corrupt("entries don't match the checkpoint"));
+            }
+            if let Some(e) = &self.earlier
+                && e.size() == old_size
+                && *e.hash() != self.subtrees.root()
+            {
+                return Err(LogError::Corrupt("entries were changed"));
+            }
+            return Ok(Arc::new(Checkpoint {
+                text: checkpoint,
+                signed,
+            }));
+        }
 
         let mut subtrees = self.subtrees.clone();
         for n in old_size / BUNDLE_LEN..checkpoint.size().div_ceil(BUNDLE_LEN) {

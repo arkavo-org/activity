@@ -5,8 +5,7 @@ use serde::{Deserialize, de::IgnoredAny};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
-    #[serde(rename = "uuid")]
-    _uuid: IgnoredAny,
+    uuid: String,
     body: Body,
 }
 
@@ -34,13 +33,21 @@ const MAX_READERS: usize = 20;
 #[must_use]
 pub fn readers(tdf: &[u8]) -> Option<Vec<String>> {
     let policy = activity_core::tdf::policy(tdf)?;
-    let body = serde_json::from_slice::<Policy>(&policy).ok()?.body;
+    let policy = serde_json::from_slice::<Policy>(&policy).ok()?;
+    if !is_policy_uuid(&policy.uuid) {
+        return None;
+    }
+    let body = policy.body;
     let attributes = body.data_attributes.unwrap_or_default().into_iter();
     let readers: Vec<String> = attributes.map(|a| a.attribute).collect();
     let is_valid = readers.len() <= MAX_READERS
         && readers.iter().all(|r| is_reader(r))
         && body.dissem.unwrap_or_default().is_empty();
     is_valid.then_some(readers)
+}
+
+fn is_policy_uuid(uuid: &str) -> bool {
+    !uuid.is_empty() && uuid.len() <= 36 && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 /// Whether this is a reader attribute that the authorization service accepts.

@@ -145,6 +145,42 @@ fn replay_detects_altered_and_missing_hash_tiles() {
 }
 
 #[test]
+fn replay_rejects_hash_tiles_with_trailing_bytes() {
+    let dir = tempdir().unwrap();
+    open(&dir).append(&batch(300, "a")).unwrap();
+    for tile in ["0/000", "0/001.p/44"] {
+        let path = dir.path().join("tile").join(tile);
+        let original = fs::read(&path).unwrap();
+        let mut extended = original.clone();
+        extended.push(0);
+        fs::write(&path, &extended).unwrap();
+        assert!(
+            matches!(
+                replay(dir.path(), ORIGIN, &signer().verifier(), |_, _| ()),
+                Err(LogError::Corrupt(_))
+            ),
+            "extended {tile}"
+        );
+        fs::write(&path, &original).unwrap();
+    }
+    assert!(replay(dir.path(), ORIGIN, &signer().verifier(), |_, _| ()).is_ok());
+}
+
+#[test]
+fn open_rejects_size_zero_checkpoint_with_wrong_hash() {
+    use activity_core::note::sign_checkpoint;
+    use tlog_checkpoint::CheckpointText;
+    use tlog_core::record_hash;
+
+    let dir = tempdir().unwrap();
+    drop(open(&dir));
+    let bogus = CheckpointText::new(ORIGIN, 0, record_hash(b"not empty"), &[]).unwrap();
+    let note = sign_checkpoint(&bogus, &signer()).unwrap();
+    fs::write(dir.path().join("checkpoint"), note).unwrap();
+    assert!(matches!(try_open(&dir), Err(LogError::Corrupt(_))));
+}
+
+#[test]
 fn notices_changed_missing_and_extended_parts() {
     // The tree hash doesn't cover parts, so these only differ in what the envelope says.
     let mut changed = vector();

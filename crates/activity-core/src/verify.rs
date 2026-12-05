@@ -20,7 +20,11 @@ pub fn verify_inclusion(
     proof: &Proof,
 ) -> Result<(), EntryError> {
     let entry = Entry::decode(entry)?;
-    entry.check_parts(&entry.envelope()?)?;
+    let envelope = entry.envelope()?;
+    if envelope.log_origin != checkpoint.origin() {
+        return Err(EntryError::WrongOrigin);
+    }
+    entry.check_parts(&envelope)?;
     let (size, root) = (checkpoint.size(), *checkpoint.hash());
     let leaf = record_hash(&entry.leaf());
     Ok(verify_inclusion_proof(proof, size, root, index, leaf)?)
@@ -36,6 +40,9 @@ pub fn verify_consistency(
     new: &CheckpointText,
     proof: &[Hash],
 ) -> Result<(), TlogError> {
+    if old.origin() != new.origin() {
+        return Err(TlogError::InvalidProof);
+    }
     verify_consistency_proof(proof, new.size(), *new.hash(), old.size(), *old.hash())
 }
 
@@ -62,5 +69,25 @@ mod tests {
         let core = entry.parts.get_mut(&PartKind::Core).unwrap();
         *core.last_mut().unwrap() ^= 1;
         assert!(check(&entry).is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_origin_for_inclusion_and_consistency() {
+        let hex = include_str!("../testdata/entry-v1.hex").trim();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let entry = Entry::decode(&bytes).unwrap();
+        let root = record_hash(&entry.leaf());
+        let other = CheckpointText::new("activity.arkavo.net/other", 1, root, &[]).unwrap();
+        assert!(matches!(
+            verify_inclusion(&other, 0, &bytes, &vec![]),
+            Err(EntryError::WrongOrigin)
+        ));
+
+        let matching = CheckpointText::new("activity.arkavo.net/test", 1, root, &[]).unwrap();
+        assert!(verify_consistency(&matching, &matching, &[]).is_ok());
+        assert!(verify_consistency(&matching, &other, &[]).is_err());
     }
 }

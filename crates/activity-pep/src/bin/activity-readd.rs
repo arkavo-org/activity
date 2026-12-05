@@ -61,7 +61,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
-    let keys_url = format!("{}/.well-known/cose-keys", args.issuer);
+    let keys_url = format!(
+        "{}/.well-known/cose-keys",
+        args.issuer.trim_end_matches('/')
+    );
     let tokens = TokenVerifier::new(keys_url, args.issuer.clone(), args.audience)?;
     let decisions = Decisions::new(DecisionsConfig {
         url: args.authz_url,

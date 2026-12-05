@@ -52,7 +52,7 @@ pub fn router(
         callers: Callers::new(tokens, REQUESTS_PER_HOUR),
         registry,
         origin: origin.to_owned(),
-        entries_url: format!("{log_url}/v1/entries"),
+        entries_url: format!("{}/v1/entries", log_url.trim_end_matches('/')),
         http: reqwest::Client::new(),
     };
     Ok(Router::new()
@@ -70,15 +70,25 @@ async fn register(
     let (Person { account, .. }, now) = service.callers.limited_caller(&headers).await?;
     let bad_request = |message| error(StatusCode::BAD_REQUEST, message);
     let body: Value = serde_json::from_slice(&body).map_err(|_| bad_request("malformed JSON"))?;
-    let field = |name: &str| body[name].as_str().unwrap_or_default();
-    let key =
-        MlDsa87NoteVerifier::from_vkey(field("vkey")).map_err(|_| bad_request("malformed vkey"))?;
+    let vkey = body["vkey"].as_str().unwrap_or_default().to_owned();
     let signature = BASE64_STANDARD
-        .decode(field("signature"))
+        .decode(body["signature"].as_str().unwrap_or_default())
         .unwrap_or_default();
-    if !app::verify_registration(&key, &service.origin, &account, &signature) {
-        return Err(bad_request("the signature doesn't match the key"));
-    }
+    let origin = service.origin.clone();
+    let verify_account = account.clone();
+    let key = tokio::task::spawn_blocking(move || {
+        let key =
+            MlDsa87NoteVerifier::from_vkey(&vkey).map_err(|_| bad_request("malformed vkey"))?;
+        if !app::is_producer_id(key.name().as_str()) {
+            return Err(error(StatusCode::BAD_REQUEST, RegistryError::BadId));
+        }
+        if !app::verify_registration(&key, &origin, &verify_account, &signature) {
+            return Err(bad_request("the signature doesn't match the key"));
+        }
+        Ok(key)
+    })
+    .await
+    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))??;
     let producer = key.name().to_string();
     service
         .with_registry(move |registry| registry.register(&account, &key, now))

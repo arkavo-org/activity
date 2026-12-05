@@ -54,8 +54,12 @@ pub fn policy(tdf: &[u8]) -> Option<Vec<u8>> {
     get(&parse(tdf)?, &POLICY)?.as_bytes().cloned()
 }
 
-fn parse(tdf: &[u8]) -> Option<Value> {
-    match ciborium::from_reader(tdf).ok()? {
+fn parse(mut tdf: &[u8]) -> Option<Value> {
+    let root = ciborium::from_reader(&mut tdf).ok()?;
+    if !tdf.is_empty() {
+        return None;
+    }
+    match root {
         Value::Tag(SELF_DESCRIBED_CBOR, inner) => Some(*inner),
         root => Some(root),
     }

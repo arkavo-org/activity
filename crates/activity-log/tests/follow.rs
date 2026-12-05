@@ -51,6 +51,19 @@ fn follows_new_entries() {
 }
 
 #[test]
+fn idle_poll_does_not_reread_partial_bundle() {
+    let dir = tempdir().unwrap();
+    append(dir.path(), 3, "a");
+    let mut follower = follow(dir.path(), &dir.path().join("seen")).unwrap();
+    assert_eq!(poll(&mut follower).unwrap().len(), 3);
+
+    // Removing the partial bundle proves an idle poll does not touch it.
+    fs::remove_file(dir.path().join("tile/entries/000.p/3")).unwrap();
+    let checkpoint = follower.poll(|_, _| panic!("nothing is new")).unwrap();
+    assert_eq!(checkpoint.text.size(), 3);
+}
+
+#[test]
 fn follows_a_log_that_starts_empty() {
     let dir = tempdir().unwrap();
     append(dir.path(), 0, "a");

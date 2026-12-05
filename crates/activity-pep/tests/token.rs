@@ -129,3 +129,91 @@ async fn reports_missing_keys() {
         assert_eq!(result, Err(TokenError::KeysUnavailable));
     }
 }
+
+#[tokio::test]
+async fn rejects_empty_kid_without_fetching_keys() {
+    use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+
+    let server = KeyServer::start("a", "b").await;
+    let tokens = verifier(&server.url);
+    server.stop().await;
+
+    let mut payload = Vec::new();
+    ciborium::into_writer(&Value::Map(claims(ALICE, NOW)), &mut payload).unwrap();
+    let header = HeaderBuilder::new()
+        .algorithm(iana::Algorithm::ES256)
+        .build();
+    let key = SigningKey::from_slice(&[b'a'; 32]).unwrap();
+    let sign1 = CoseSign1Builder::new()
+        .protected(header)
+        .payload(payload)
+        .create_signature(b"", |data| {
+            let sig: Signature = key.sign(data);
+            sig.to_bytes().to_vec()
+        })
+        .build();
+    let mut raw = vec![0xd8, 0x3d];
+    raw.extend(sign1.to_vec().unwrap());
+    let empty_kid = BASE64_URL_SAFE_NO_PAD.encode(raw);
+    assert_eq!(
+        account(&tokens, &empty_kid, NOW).await,
+        Err(TokenError::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn ignores_non_es256_or_non_verify_cose_keys() {
+    use axum::{Router, routing::get};
+    use coset::{AsCborValue, CoseKeyBuilder, iana};
+    use p256::ecdsa::SigningKey;
+    use tokio::net::TcpListener;
+
+    let signing = SigningKey::from_slice(&[b'a'; 32]).unwrap();
+    let point = signing.verifying_key().to_sec1_point(false);
+    let (x, y) = (point.x().unwrap().to_vec(), point.y().unwrap().to_vec());
+
+    let wrong_alg =
+        CoseKeyBuilder::new_ec2_pub_key(iana::EllipticCurve::P_256, x.clone(), y.clone())
+            .key_id(b"wrong-alg".to_vec())
+            .algorithm(iana::Algorithm::ECDH_ES_HKDF_256)
+            .build()
+            .to_cbor_value()
+            .unwrap();
+    let wrong_ops =
+        CoseKeyBuilder::new_ec2_pub_key(iana::EllipticCurve::P_256, x.clone(), y.clone())
+            .key_id(b"wrong-ops".to_vec())
+            .add_key_op(iana::KeyOperation::DeriveBits)
+            .build()
+            .to_cbor_value()
+            .unwrap();
+    let valid = CoseKeyBuilder::new_ec2_pub_key(iana::EllipticCurve::P_256, x, y)
+        .key_id(b"a".to_vec())
+        .algorithm(iana::Algorithm::ES256)
+        .add_key_op(iana::KeyOperation::Verify)
+        .build()
+        .to_cbor_value()
+        .unwrap();
+    let mut body = Vec::new();
+    ciborium::into_writer(&Value::Array(vec![wrong_alg, wrong_ops, valid]), &mut body).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/cose-keys", listener.local_addr().unwrap());
+    let router = Router::new().route("/cose-keys", get(move || std::future::ready(body.clone())));
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let tokens = verifier(&url);
+    assert_eq!(
+        account(&tokens, &mint("a", claims(ALICE, NOW)), NOW).await,
+        Ok(ALICE.into())
+    );
+    assert_eq!(
+        account(&tokens, &mint("wrong-alg", claims(ALICE, NOW)), NOW).await,
+        Err(TokenError::Invalid)
+    );
+    assert_eq!(
+        account(&tokens, &mint("wrong-ops", claims(ALICE, NOW)), NOW).await,
+        Err(TokenError::Invalid)
+    );
+    task.abort();
+}

@@ -82,12 +82,22 @@ impl Registry {
             return Ok(());
         }
         // The key must be safely stored before anything can be published with it.
-        let mut file = File::create_new(file).map_err(|e| match e.kind() {
+        // Write and sync to a temp file first, then publish without overwriting via hard_link so
+        // concurrent readers never observe an empty/partial file and failed writes leave no key.
+        let tmp = self
+            .app_keys
+            .join(format!(".{id}.{}.tmp", std::process::id()));
+        let publish = (|| -> io::Result<()> {
+            let mut tmp_file = File::create(&tmp)?;
+            tmp_file.write_all(vkey.as_bytes())?;
+            tmp_file.sync_all()?;
+            fs::hard_link(&tmp, &file)
+        })();
+        let _ = fs::remove_file(&tmp);
+        publish.map_err(|e| match e.kind() {
             ErrorKind::AlreadyExists => RegistryError::Taken,
             _ => e.into(),
         })?;
-        file.write_all(vkey.as_bytes())?;
-        file.sync_all()?;
         File::open(&self.app_keys)?.sync_all()?;
         db.execute(
             "INSERT INTO producers VALUES (?1, ?2, strftime('%Y-%m', ?3, 'unixepoch'))",
@@ -218,6 +228,13 @@ mod tests {
 
         let result = registry.register("alice", &key("../evil", 1), DEC4);
         assert!(matches!(result, Err(RegistryError::BadId)));
+
+        // No temporary files should remain after registration or conflict.
+        let leftover_tmps = fs::read_dir(&apps)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmps);
     }
 
     #[test]

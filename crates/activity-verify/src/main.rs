@@ -60,25 +60,30 @@ fn main() -> ExitCode {
 
 /// Returns the size of the log if the check passes.
 fn run(command: Command) -> Result<u64, Box<dyn Error>> {
-    let (Command::Log(log) | Command::Inclusion { log, .. } | Command::Consistency { log, .. }) =
-        &command;
-    let verifier = MlDsa87NoteVerifier::from_vkey(&log.vkey)?;
-    let checkpoint = read_checkpoint(&log.dir, &log.origin, &verifier)?;
-    let size = checkpoint.size();
-    let tiles = DirTiles::new(&log.dir);
-    let hashes = TileHashReader::new(size, *checkpoint.hash(), &tiles);
-
     match &command {
-        Command::Log(_) => {
-            replay(&log.dir, &log.origin, &verifier, |_, _| ())?;
+        Command::Log(log) => {
+            let verifier = MlDsa87NoteVerifier::from_vkey(&log.vkey)?;
+            let checkpoint = replay(&log.dir, &log.origin, &verifier, |_, _| ())?;
+            Ok(checkpoint.size())
         }
-        Command::Inclusion { index, .. } => {
+        Command::Inclusion { log, index } => {
+            let verifier = MlDsa87NoteVerifier::from_vkey(&log.vkey)?;
+            let checkpoint = read_checkpoint(&log.dir, &log.origin, &verifier)?;
+            let size = checkpoint.size();
+            let tiles = DirTiles::new(&log.dir);
+            let hashes = TileHashReader::new(size, *checkpoint.hash(), &tiles);
             let entry = read_entry(&log.dir, &checkpoint, *index)?;
             Entry::decode(&entry)?.check_complete()?;
             let proof = inclusion_proof(size, *index, &hashes)?;
             verify_inclusion(&checkpoint, *index, &entry, &proof)?;
+            Ok(size)
         }
-        Command::Consistency { old, .. } => {
+        Command::Consistency { log, old } => {
+            let verifier = MlDsa87NoteVerifier::from_vkey(&log.vkey)?;
+            let checkpoint = read_checkpoint(&log.dir, &log.origin, &verifier)?;
+            let size = checkpoint.size();
+            let tiles = DirTiles::new(&log.dir);
+            let hashes = TileHashReader::new(size, *checkpoint.hash(), &tiles);
             let old = open_signed_checkpoint(&fs::read(old)?, &log.origin, &verifier)?;
             if old.size() > size {
                 return Err("the log has fewer entries than the older checkpoint".into());
@@ -89,7 +94,7 @@ fn run(command: Command) -> Result<u64, Box<dyn Error>> {
                 old_size => consistency_proof(size, old_size, &hashes)?,
             };
             verify_consistency(&old, &checkpoint, &proof)?;
+            Ok(size)
         }
     }
-    Ok(size)
 }
