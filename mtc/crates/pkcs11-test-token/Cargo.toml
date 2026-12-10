@@ -1,0 +1,17 @@
+[package]
+name = "pkcs11-test-token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Test-only in-memory PKCS#11 v2.40 + ML-DSA token cdylib for activity-mtc Cryptoki integration tests"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+cryptoki-sys.workspace = true
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
