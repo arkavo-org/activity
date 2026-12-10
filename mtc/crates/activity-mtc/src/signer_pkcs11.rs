@@ -243,6 +243,7 @@ mod cryptoki_driver {
     use std::sync::Mutex;
 
     use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
+    use cryptoki::error::{Error as CryptokiError, RvError};
     use cryptoki::mechanism::Mechanism;
     use cryptoki::mechanism::dsa::{HedgeType, SignAdditionalContext};
     use cryptoki::object::{
@@ -290,8 +291,10 @@ mod cryptoki_driver {
 
             let ctx = Pkcs11::new(&config.module_path)
                 .map_err(|_| SignerError::Backend("failed to load PKCS#11 module"))?;
-            ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
-                .map_err(|_| SignerError::Backend("PKCS#11 C_Initialize failed"))?;
+            match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+                Ok(()) | Err(CryptokiError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
+                Err(_) => return Err(SignerError::Backend("PKCS#11 C_Initialize failed")),
+            }
 
             let slots = ctx
                 .get_slots_with_token()

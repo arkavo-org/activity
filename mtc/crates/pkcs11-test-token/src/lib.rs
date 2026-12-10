@@ -6,7 +6,6 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
@@ -240,11 +239,11 @@ fn build_test_objects() -> Vec<TokenObject> {
         true,
         false,
     );
-    // 6. Missing CKA_EXTRACTABLE and CKA_SENSITIVE (unavailable attributes) -> must fail closed!
+    // 6a. Missing CKA_SENSITIVE -> must fail closed on CKA_SENSITIVE!
     push_key_pair(
         &mut out,
         &mut h,
-        "mirror-missing-attrs",
+        "mirror-missing-sensitive",
         &[0x06],
         &ML_DSA_44_SIGNING,
         1312,
@@ -252,9 +251,63 @@ fn build_test_objects() -> Vec<TokenObject> {
         Some(CKP_ML_DSA_44),
         Some(true),
         None,
+        Some(false),
+        Some(true),
+        Some(true),
+        true,
+        false,
+    );
+    // 6b. Missing CKA_EXTRACTABLE -> must fail closed on CKA_EXTRACTABLE!
+    push_key_pair(
+        &mut out,
+        &mut h,
+        "mirror-missing-extractable",
+        &[0x16],
+        &ML_DSA_44_SIGNING,
+        1312,
+        2420,
+        Some(CKP_ML_DSA_44),
+        Some(true),
+        Some(true),
         None,
         Some(true),
         Some(true),
+        true,
+        false,
+    );
+    // 6c. Missing CKA_ALWAYS_SENSITIVE -> must fail closed on CKA_ALWAYS_SENSITIVE!
+    push_key_pair(
+        &mut out,
+        &mut h,
+        "mirror-missing-always-sensitive",
+        &[0x26],
+        &ML_DSA_44_SIGNING,
+        1312,
+        2420,
+        Some(CKP_ML_DSA_44),
+        Some(true),
+        Some(true),
+        Some(false),
+        None,
+        Some(true),
+        true,
+        false,
+    );
+    // 6d. Missing CKA_NEVER_EXTRACTABLE -> must fail closed on CKA_NEVER_EXTRACTABLE!
+    push_key_pair(
+        &mut out,
+        &mut h,
+        "mirror-missing-never-extractable",
+        &[0x36],
+        &ML_DSA_44_SIGNING,
+        1312,
+        2420,
+        Some(CKP_ML_DSA_44),
+        Some(true),
+        Some(true),
+        Some(false),
+        Some(true),
+        None,
         true,
         false,
     );
@@ -613,7 +666,10 @@ unsafe extern "C" fn C_GetAttributeValue(
     let Some(obj) = st.objects.iter().find(|o| o.handle == hObject) else {
         return CKR_KEY_HANDLE_INVALID;
     };
-    if ulCount > 0 && pTemplate.is_null() {
+    if ulCount == 0 {
+        return CKR_OK;
+    }
+    if pTemplate.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
     let attrs = unsafe { std::slice::from_raw_parts_mut(pTemplate, ulCount as usize) };
@@ -682,7 +738,8 @@ unsafe extern "C" fn C_SignInit(
         if mech.ulParameterLen as usize != std::mem::size_of::<CK_SIGN_ADDITIONAL_CONTEXT>() {
             return CKR_MECHANISM_PARAM_INVALID;
         }
-        let ctx = unsafe { &*mech.pParameter.cast::<CK_SIGN_ADDITIONAL_CONTEXT>() };
+        let ctx =
+            unsafe { ptr::read_unaligned(mech.pParameter.cast::<CK_SIGN_ADDITIONAL_CONTEXT>()) };
         if ctx.ulContextLen != 0 {
             return CKR_MECHANISM_PARAM_INVALID;
         }
@@ -841,6 +898,5 @@ pub unsafe extern "C" fn C_GetFunctionList(ppFunctionList: CK_FUNCTION_LIST_PTR_
     unsafe {
         *ppFunctionList = ptr::addr_of_mut!(FUNCTION_LIST);
     }
-    let _ = ptr::null::<c_void>();
     CKR_OK
 }

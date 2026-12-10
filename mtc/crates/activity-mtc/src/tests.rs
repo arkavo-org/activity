@@ -1932,4 +1932,157 @@ fn envelope_and_private_file_edge_cases_fail_closed() {
             Err(SignerError::Key(KeyError::Permissions(_)))
         ));
     }
+
+    // KMS unwrap helper command strips loader, interpreter-hook, and BASH_FUNC_*
+    // env vars while setting ARKAVO_KMS_KEY_ID and leaving cloud-SDK vars untouched.
+    let inherited: Vec<std::ffi::OsString> = [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "BASH_FUNC_evil%%",
+        "AWS_REGION",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    let cmd = crate::signer_envelope::build_kms_command(
+        Path::new("/usr/local/bin/kms-unwrap"),
+        &["--region".to_owned(), "us-east-1".to_owned()],
+        "kms-key-123",
+        inherited,
+    );
+    let env_map: HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+        .collect();
+    for removed in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "CDPATH",
+        "BASH_FUNC_evil%%",
+    ] {
+        assert_eq!(
+            env_map.get(std::ffi::OsStr::new(removed)),
+            Some(&None),
+            "{removed} must be explicitly removed from KMS helper env"
+        );
+    }
+    assert_eq!(
+        env_map.get(std::ffi::OsStr::new("ARKAVO_KMS_KEY_ID")),
+        Some(&Some(std::ffi::OsString::from("kms-key-123")))
+    );
+    assert!(!env_map.contains_key(std::ffi::OsStr::new("AWS_REGION")));
+}
+
+#[tokio::test]
+async fn mirror_timestamp_clamps_monotonically_across_clock_rollback() {
+    const FUTURE_TS_SECS: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+
+    let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+    let mirror_pub = mirror_key.public_key().clone();
+    let ca_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+    let mirror_signer: Arc<dyn Signer> =
+        Arc::new(SoftwareSigner::from_key(SignerRole::MirrorCosigner, mirror_key).unwrap());
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let public_dir = root_dir.path().join("public");
+    let ticket_key = root_dir.path().join("private/ticket.key");
+    let checkpoint_url = format!("/mtc/{}/checkpoint", origin_hash(LOG_ORIGIN));
+
+    let (entries, _root_20, hashes) = build_log(20);
+    let reader = MapReader { hashes: &hashes };
+    let root_16 = tree_hash(16, &reader).unwrap();
+
+    // Commit size 16 normally first so tiles and frontier are durable on disk.
+    let handle1 = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        LOG_ORIGIN,
+        Arc::clone(&mirror_signer),
+        vec![ca_key.public_key().clone()],
+    )
+    .unwrap();
+    push_tree_with_ca(
+        &handle1.router(),
+        &ca_key,
+        &entries,
+        &hashes,
+        0,
+        16,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    drop(handle1);
+
+    // Replace the persisted checkpoint's mirror signature with a valid future
+    // timestamp (simulating a wall clock that subsequently stepped backwards).
+    let text_16 = CheckpointText::new(LOG_ORIGIN, 16, root_16, &[]).unwrap();
+    let ca_sig_16 = sign_ca_checkpoint(&ca_key, CA_TIMESTAMP_SECS, &text_16);
+    let mirror_name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap();
+    let future_msg =
+        build_cosigned_message(&mirror_name, FUTURE_TS_SECS, LOG_ORIGIN, 0, 16, &root_16);
+    let future_raw = mirror_signer.sign(&future_msg).unwrap();
+    let mirror_id = signed_note::compute_key_id(
+        &mirror_name,
+        &[SignatureType::MlDsa44 as u8],
+        mirror_pub.raw(),
+    );
+    let future_mirror_sig = NoteSignature::new(
+        mirror_name.clone(),
+        mirror_id,
+        checkpoint_cosignature(FUTURE_TS_SECS, &future_raw),
+    );
+    let future_note = Note::new(&text_16.to_bytes(), &[ca_sig_16, future_mirror_sig]).unwrap();
+    fs::write(public_dir.join("checkpoint"), future_note.to_bytes()).unwrap();
+
+    // Reopen mirror (restores last_mirror_ts_secs = FUTURE_TS_SECS) and advance to size 20.
+    let handle2 = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        LOG_ORIGIN,
+        Arc::clone(&mirror_signer),
+        vec![ca_key.public_key().clone()],
+    )
+    .unwrap();
+    let app2 = handle2.router();
+    push_tree_with_ca(
+        &app2,
+        &ca_key,
+        &entries,
+        &hashes,
+        16,
+        20,
+        CA_TIMESTAMP_SECS + 10,
+    )
+    .await;
+
+    let (status, _, published) = send(&app2, get(&checkpoint_url)).await;
+    assert_eq!(status, StatusCode::OK);
+    let published_note = Note::from_bytes(&published).unwrap();
+    let mirror_verifier = SubtreeV1Verifier::new(mirror_name, mirror_pub).unwrap();
+    let (verified, _) = published_note
+        .verify(&VerifierList::new(vec![Box::new(mirror_verifier.clone())]))
+        .unwrap();
+    assert_eq!(verified.len(), 1);
+    let clamped_ts_secs = mirror_verifier
+        .extract_timestamp_millis(verified[0].signature())
+        .unwrap()
+        .unwrap()
+        / 1000;
+    assert!(
+        clamped_ts_secs >= FUTURE_TS_SECS,
+        "mirror timestamp {clamped_ts_secs} must not regress below persisted {FUTURE_TS_SECS}"
+    );
 }

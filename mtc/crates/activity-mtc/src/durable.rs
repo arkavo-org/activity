@@ -234,12 +234,18 @@ pub(crate) fn validate_ticket_key_path_outside_dir(
 }
 
 /// Loads or durably creates the 32-byte `ticket.key` at `ticket_key_path`,
-/// strictly outside `public_dir`, enforcing mode `0600` and `O_NOFOLLOW`.
+/// strictly outside `public_dir`, enforcing mode `0600` and `O_NOFOLLOW` on
+/// the key file and `mode & 0o077 == 0` on any existing parent directory.
 pub(crate) fn load_or_create_ticket_key_at(
     public_dir: &Path,
     ticket_key_path: &Path,
 ) -> Result<Zeroizing<[u8; 32]>, MirrorError> {
     validate_ticket_key_path_outside_dir(public_dir, ticket_key_path)?;
+    if let Some(parent) = ticket_key_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        check_private_dir_permissions(parent)?;
+    }
     match read_private_bytes(ticket_key_path, 32) {
         Ok(bytes) => parse_ticket_key_bytes(&bytes),
         Err(KeyError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {

@@ -144,22 +144,59 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     }
 
     // 2. Fail-closed key custody & attribute checks (H1 regression suite).
-    for label in [
-        "mirror-extractable",
-        "mirror-nonsensitive",
-        "mirror-not-always-sensitive",
-        "mirror-not-never-extractable",
-        "mirror-missing-attrs",
-        "mirror-missing-param",
-        "mirror-mismatched-pub",
-        "mirror-no-sign",
+    // Each case verifies the exact custody check that rejected the key.
+    for (label, expected_msg) in [
+        (
+            "mirror-extractable",
+            "PKCS#11 private key must have CKA_EXTRACTABLE=false",
+        ),
+        (
+            "mirror-nonsensitive",
+            "PKCS#11 private key must have CKA_SENSITIVE=true",
+        ),
+        (
+            "mirror-not-always-sensitive",
+            "PKCS#11 private key must have CKA_ALWAYS_SENSITIVE=true",
+        ),
+        (
+            "mirror-not-never-extractable",
+            "PKCS#11 private key must have CKA_NEVER_EXTRACTABLE=true",
+        ),
+        (
+            "mirror-missing-sensitive",
+            "PKCS#11 private key must have CKA_SENSITIVE=true",
+        ),
+        (
+            "mirror-missing-extractable",
+            "PKCS#11 private key must have CKA_EXTRACTABLE=false",
+        ),
+        (
+            "mirror-missing-always-sensitive",
+            "PKCS#11 private key must have CKA_ALWAYS_SENSITIVE=true",
+        ),
+        (
+            "mirror-missing-never-extractable",
+            "PKCS#11 private key must have CKA_NEVER_EXTRACTABLE=true",
+        ),
+        (
+            "mirror-missing-param",
+            "PKCS#11 private key missing CKA_PARAMETER_SET",
+        ),
+        (
+            "mirror-mismatched-pub",
+            "PKCS#11 startup probe signature did not verify against public key",
+        ),
+        (
+            "mirror-no-sign",
+            "PKCS#11 private key lookup must match exactly one signing ML-DSA key",
+        ),
     ] {
         let cfg = base_config(module_path.clone(), pin_file.clone(), label);
         let err = Pkcs11Signer::open(SignerRole::MirrorCosigner, &cfg)
             .expect_err(&format!("{label} must be refused"));
         assert!(
-            matches!(err, SignerError::Backend(_)),
-            "unexpected error for {label}: {err}"
+            matches!(err, SignerError::Backend(msg) if msg == expected_msg),
+            "unexpected error for {label}: got {err:?}, expected Backend({expected_msg:?})"
         );
     }
 

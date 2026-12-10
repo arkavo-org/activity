@@ -170,7 +170,12 @@ struct Args {
     dev_mode: Option<bool>,
 
     /// Explicit production opt-in permitting local software/file signers outside `--dev-mode`.
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(
+        long,
+        alias = "allow-local-signer-in-production",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     allow_software_signer_in_production: Option<bool>,
 }
 
@@ -902,23 +907,29 @@ mod tests {
         .unwrap();
         assert!(resolve_config(&non_loopback, &MirrorFileConfig::default()).is_err());
 
-        // Explicit --allow-software-signer-in-production permits software signer on non-loopback.
-        let opt_in = Args::try_parse_from([
-            "activity-mtcd",
-            "--dir",
-            "/tmp/mtcd-public",
-            "--ticket-key",
-            "/tmp/mtcd-private/ticket.key",
-            "--mirror-key",
-            "/tmp/mtcd-private/mirror.pem",
-            "--ca-public",
-            "/tmp/mtcd-public/ca.spki.pem",
-            "--listen",
-            "0.0.0.0:8701",
+        // Explicit --allow-software-signer-in-production (and its alias
+        // --allow-local-signer-in-production) permits software signer on non-loopback.
+        for opt_flag in [
             "--allow-software-signer-in-production",
-        ])
-        .unwrap();
-        resolve_config(&opt_in, &MirrorFileConfig::default()).unwrap();
+            "--allow-local-signer-in-production",
+        ] {
+            let opt_in = Args::try_parse_from([
+                "activity-mtcd",
+                "--dir",
+                "/tmp/mtcd-public",
+                "--ticket-key",
+                "/tmp/mtcd-private/ticket.key",
+                "--mirror-key",
+                "/tmp/mtcd-private/mirror.pem",
+                "--ca-public",
+                "/tmp/mtcd-public/ca.spki.pem",
+                "--listen",
+                "0.0.0.0:8701",
+                opt_flag,
+            ])
+            .unwrap();
+            resolve_config(&opt_in, &MirrorFileConfig::default()).unwrap();
+        }
 
         // CLI `--dev-mode=false` overrides TOML `dev_mode = true`.
         let toml_dev = MirrorFileConfig::from_toml_str(
@@ -1345,7 +1356,91 @@ kms_base64_output = true
             Err(StartupError::Mirror(MirrorError::PrivateFileInPublicDir(_)))
         ));
 
-        // World/group-readable existing --private-state-dir -> refused.
+        // --mirror-envelope, --mirror-passphrase-file, --mirror-kek-file, and
+        // --mirror-pkcs11-pin-file inside --dir -> all refused (M3).
+        let in_dir_envelope = public_dir.join("mirror.sealed.json");
+        let in_dir_pass = public_dir.join("mirror.pass");
+        let in_dir_kek = public_dir.join("mirror.kek");
+        let in_dir_pin = public_dir.join("hsm.pin");
+        let ok_envelope = private_dir.join("mirror.sealed.json");
+        for args_vec in [
+            vec![
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-signer-backend",
+                "kms-envelope",
+                "--mirror-envelope",
+                in_dir_envelope.to_str().unwrap(),
+                "--mirror-passphrase-file",
+                private_dir.join("ok.pass").to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--dev-mode",
+            ],
+            vec![
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-signer-backend",
+                "kms-envelope",
+                "--mirror-envelope",
+                ok_envelope.to_str().unwrap(),
+                "--mirror-passphrase-file",
+                in_dir_pass.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--dev-mode",
+            ],
+            vec![
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-signer-backend",
+                "kms-envelope",
+                "--mirror-envelope",
+                ok_envelope.to_str().unwrap(),
+                "--mirror-kek-file",
+                in_dir_kek.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--dev-mode",
+            ],
+            vec![
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-signer-backend",
+                "pkcs11",
+                "--mirror-pkcs11-module",
+                "/usr/lib/libsofthsm2.so",
+                "--mirror-pkcs11-token-label",
+                "mtc-mirror",
+                "--mirror-pkcs11-key-label",
+                "mirror",
+                "--mirror-pkcs11-pin-file",
+                in_dir_pin.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+            ],
+        ] {
+            let parsed = Args::try_parse_from(args_vec).unwrap();
+            let resolved = resolve_config(&parsed, &MirrorFileConfig::default()).unwrap();
+            assert!(matches!(
+                open_runtime(&resolved),
+                Err(StartupError::Mirror(MirrorError::PrivateFileInPublicDir(_)))
+            ));
+        }
+
+        // World/group-readable existing --private-state-dir or --ticket-key parent dir -> refused.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1366,6 +1461,32 @@ kms_base64_output = true
             let resolved = resolve_config(&args_loose_dir, &MirrorFileConfig::default()).unwrap();
             assert!(matches!(
                 open_runtime(&resolved),
+                Err(StartupError::Mirror(MirrorError::Key(
+                    KeyError::Permissions(_)
+                )))
+            ));
+
+            let loose_ticket_parent = dir.path().join("loose-ticket-parent");
+            fs::create_dir_all(&loose_ticket_parent).unwrap();
+            fs::set_permissions(&loose_ticket_parent, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let args_loose_ticket_parent = Args::try_parse_from([
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--ticket-key",
+                loose_ticket_parent.join("ticket.key").to_str().unwrap(),
+                "--mirror-key",
+                mirror_path.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--dev-mode",
+            ])
+            .unwrap();
+            let resolved_ticket =
+                resolve_config(&args_loose_ticket_parent, &MirrorFileConfig::default()).unwrap();
+            assert!(matches!(
+                open_runtime(&resolved_ticket),
                 Err(StartupError::Mirror(MirrorError::Key(
                     KeyError::Permissions(_)
                 )))

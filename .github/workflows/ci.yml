@@ -44,6 +44,7 @@ jobs:
           key: msrv
       - run: cargo +1.100 check --workspace --all-targets --locked
       - run: cargo +1.100 check --manifest-path mtc/Cargo.toml --workspace --all-targets --locked
+      - run: cargo +1.100 check --manifest-path mtc/Cargo.toml -p activity-mtc --all-targets --features pkcs11 --locked
 
   activity-mtc:
     name: activity-mtc

@@ -5,6 +5,7 @@
 # azul rev without `sha384`.
 [workspace]
 members = ["crates/*"]
+default-members = ["crates/activity-mtc"]
 resolver = "3"
 
 [workspace.package]

@@ -126,39 +126,41 @@ async fn origin_checkpoint(
     State(handle): State<MirrorHandle>,
     Path(origin_hash): Path<String>,
 ) -> Response {
-    checkpoint(&handle, Some(&origin_hash))
+    checkpoint(handle, Some(origin_hash)).await
 }
 
 async fn ca_checkpoint(State(handle): State<MirrorHandle>) -> Response {
-    checkpoint(&handle, None)
+    checkpoint(handle, None).await
 }
 
 async fn origin_tile(
     State(handle): State<MirrorHandle>,
     Path((origin_hash, tile_path)): Path<(String, String)>,
 ) -> Response {
-    tile(&handle, Some(&origin_hash), &tile_path)
+    tile(handle, Some(origin_hash), tile_path).await
 }
 
 async fn ca_tile(State(handle): State<MirrorHandle>, Path(tile_path): Path<String>) -> Response {
-    tile(&handle, None, &tile_path)
+    tile(handle, None, tile_path).await
 }
 
 async fn landmarks() -> Response {
     typed(StatusCode::OK, PLAIN, Some(SHORT_CACHE), EMPTY_LANDMARKS)
 }
 
-fn checkpoint(handle: &MirrorHandle, origin_hash: Option<&str>) -> Response {
-    match handle.published(origin_hash) {
-        Some(bytes) => typed(StatusCode::OK, PLAIN, Some(SHORT_CACHE), bytes),
-        None => empty(StatusCode::NOT_FOUND),
+async fn checkpoint(handle: MirrorHandle, origin_hash: Option<String>) -> Response {
+    match tokio::task::spawn_blocking(move || handle.published(origin_hash.as_deref())).await {
+        Ok(Some(bytes)) => typed(StatusCode::OK, PLAIN, Some(SHORT_CACHE), bytes),
+        Ok(None) => empty(StatusCode::NOT_FOUND),
+        Err(join_err) => internal(&join_err),
     }
 }
 
-fn tile(handle: &MirrorHandle, origin_hash: Option<&str>, path: &str) -> Response {
-    match handle.tile(origin_hash, path) {
-        Some(bytes) => typed(StatusCode::OK, TILE_TYPE, Some(TILE_CACHE), bytes),
-        None => empty(StatusCode::NOT_FOUND),
+async fn tile(handle: MirrorHandle, origin_hash: Option<String>, path: String) -> Response {
+    match tokio::task::spawn_blocking(move || handle.tile(origin_hash.as_deref(), &path)).await {
+        Ok(Some(bytes)) => typed(StatusCode::OK, TILE_TYPE, Some(TILE_CACHE), bytes),
+        Ok(None) => empty(StatusCode::NOT_FOUND),
+        Err(join_err) => internal(&join_err),
     }
 }
 
