@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*"]
+# `mtc` is a separate SHA-256 workspace (activity-mtcd); see mtc/Cargo.toml.
+exclude = ["mtc"]
 resolver = "3"
 
 [workspace.package]

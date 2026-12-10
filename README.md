@@ -66,3 +66,16 @@ cargo run --bin activity-verify -- log \
 ```
 
 `inclusion --index <n>` checks one entry. `consistency --old <checkpoint file>` checks that nothing covered by an older checkpoint was changed or removed.
+
+## Mirror the MTC CA's log
+
+`mtc/` holds `activity-mtcd`, an independent [tlog-mirror](https://c2sp.org/tlog-mirror) for Arkavo's Merkle Tree Certificate CA. It is its own Cargo workspace because MTC logs hash with SHA-256 and the crates above use SHA-384.
+
+```sh
+cd mtc
+cargo run --bin activity-mtcd -- \
+  --dir mtc-data --mirror-seed mirror.seed --ca-public ca.pub \
+  --tls-cert tls.pem --tls-key tls.key
+```
+
+`--mirror-seed` is the mirror's raw 32-byte ML-DSA-44 seed and `--ca-public` the CA cosigner's raw ML-DSA-44 public key. The TLS certificate and key must be ML-DSA. The CA pushes checkpoints and entries to `https://127.0.0.1:8701/mtc/mirror`. Monitors read the checkpoint, which carries the CA's and the mirror's ML-DSA-44 signatures, and the tiles from `https://127.0.0.1:8700/mtc/ca/32473.1001/1`.
