@@ -11,10 +11,12 @@
 //! startup and are zeroized immediately after loading into [`MlDsaKey`].
 
 use std::fmt;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::pbkdf2;
@@ -42,6 +44,11 @@ const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 32;
 const MAX_ENVELOPE_BYTES: u64 = 64 * 1024;
 const MAX_SECRET_FILE_BYTES: u64 = 4096;
+/// Maximum bytes read from an external KMS unwrap helper's stdout.
+const MAX_KMS_STDOUT_BYTES: u64 = 4096;
+/// Default wall-clock timeout enforced on an external KMS unwrap helper.
+pub const DEFAULT_KMS_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const KMS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// On-disk JSON format of an envelope-sealed ML-DSA signing key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +149,7 @@ pub struct CommandKmsUnwrapper {
     program: PathBuf,
     args: Vec<String>,
     base64_output: bool,
+    timeout: Duration,
 }
 
 impl fmt::Debug for CommandKmsUnwrapper {
@@ -150,19 +158,29 @@ impl fmt::Debug for CommandKmsUnwrapper {
             .field("program", &self.program)
             .field("args_len", &self.args.len())
             .field("base64_output", &self.base64_output)
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
 
 impl CommandKmsUnwrapper {
-    /// Creates an unwrapper that invokes `program` with `args`.
+    /// Creates an unwrapper that invokes `program` with `args` using
+    /// [`DEFAULT_KMS_COMMAND_TIMEOUT`].
     #[must_use]
     pub const fn new(program: PathBuf, args: Vec<String>, base64_output: bool) -> Self {
         Self {
             program,
             args,
             base64_output,
+            timeout: DEFAULT_KMS_COMMAND_TIMEOUT,
         }
+    }
+
+    /// Overrides the wall-clock timeout applied to child execution and stdout draining.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -172,6 +190,7 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
         kms_key_id: &str,
         wrapped_dek: &[u8],
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, SignerError> {
+        let deadline = Instant::now() + self.timeout;
         let mut child = Command::new(&self.program)
             .args(&self.args)
             .env("ARKAVO_KMS_KEY_ID", kms_key_id)
@@ -181,6 +200,23 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
             .spawn()
             .map_err(|_| SignerError::Backend("failed to launch KMS unwrap helper"))?;
 
+        // Drain stdout concurrently with a strict byte cap so a chatty helper
+        // cannot fill the OS pipe buffer or exhaust memory, and wait on a
+        // channel with the shared deadline so a grandchild keeping stdout open
+        // cannot hang startup indefinitely.
+        let stdout_pipe = child.stdout.take().ok_or(SignerError::Backend(
+            "KMS unwrap helper missing stdout pipe",
+        ))?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Zeroizing::new(Vec::new());
+            let res = stdout_pipe
+                .take(MAX_KMS_STDOUT_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map(|_| buf);
+            let _ = tx.send(res);
+        });
+
         if let Some(mut stdin) = child.stdin.take() {
             let encoded = Zeroizing::new(STANDARD.encode(wrapped_dek));
             if stdin.write_all(encoded.as_bytes()).is_err() {
@@ -189,13 +225,48 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
                 return Err(SignerError::Backend("KMS unwrap helper stdin write failed"));
             }
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|_| SignerError::Backend("KMS unwrap helper wait failed"))?;
-        let raw_stdout = Zeroizing::new(output.stdout);
-        if !output.status.success() {
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SignerError::Backend("KMS unwrap helper timed out"));
+                    }
+                    let sleep_for = deadline
+                        .saturating_duration_since(now)
+                        .min(KMS_POLL_INTERVAL);
+                    std::thread::sleep(sleep_for);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SignerError::Backend("KMS unwrap helper wait failed"));
+                }
+            }
+        };
+
+        if !status.success() {
             return Err(SignerError::Backend("KMS unwrap helper exited non-zero"));
         }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let raw_stdout = match rx.recv_timeout(remaining.max(Duration::from_millis(50))) {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(_)) => {
+                return Err(SignerError::Backend("KMS unwrap helper stdout read failed"));
+            }
+            Err(_) => {
+                return Err(SignerError::Backend("KMS unwrap helper stdout timed out"));
+            }
+        };
+        if raw_stdout.len() as u64 > MAX_KMS_STDOUT_BYTES {
+            return Err(SignerError::Backend("KMS unwrap helper stdout too large"));
+        }
+
         let decoded = if self.base64_output {
             let trimmed = std::str::from_utf8(&raw_stdout)
                 .map_err(|_| SignerError::Backend("KMS helper output not UTF-8"))?

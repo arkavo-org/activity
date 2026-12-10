@@ -923,6 +923,56 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
             ),
             Err(SignerError::Backend(_))
         ));
+
+        // Hanging helper exceeds timeout and is killed cleanly.
+        let hanging_cmd = CommandKmsUnwrapper::new(
+            Path::new("/bin/sh").to_path_buf(),
+            vec!["-c".to_owned(), "sleep 5".to_owned()],
+            true,
+        )
+        .with_timeout(std::time::Duration::from_millis(120));
+        assert!(matches!(
+            EnvelopeSealedSigner::open_with_unwrapper(
+                SignerRole::MirrorCosigner,
+                &kms_env_path,
+                &hanging_cmd,
+            ),
+            Err(SignerError::Backend(_))
+        ));
+
+        // Grandchild holding stdout pipe open after parent exits 0 still respects deadline.
+        let grandchild_cmd = CommandKmsUnwrapper::new(
+            Path::new("/bin/sh").to_path_buf(),
+            vec!["-c".to_owned(), "sleep 5 & exit 0".to_owned()],
+            true,
+        )
+        .with_timeout(std::time::Duration::from_millis(120));
+        assert!(matches!(
+            EnvelopeSealedSigner::open_with_unwrapper(
+                SignerRole::MirrorCosigner,
+                &kms_env_path,
+                &grandchild_cmd,
+            ),
+            Err(SignerError::Backend(_))
+        ));
+
+        // Oversized stdout is rejected cleanly without unbounded allocation.
+        let huge_cmd = CommandKmsUnwrapper::new(
+            Path::new("/bin/sh").to_path_buf(),
+            vec![
+                "-c".to_owned(),
+                "dd if=/dev/zero bs=1024 count=16 2>/dev/null".to_owned(),
+            ],
+            false,
+        );
+        assert!(matches!(
+            EnvelopeSealedSigner::open_with_unwrapper(
+                SignerRole::MirrorCosigner,
+                &kms_env_path,
+                &huge_cmd,
+            ),
+            Err(SignerError::Backend(_))
+        ));
     }
 
     // End-to-end mirror handshake using EnvelopeSealedSigner.
