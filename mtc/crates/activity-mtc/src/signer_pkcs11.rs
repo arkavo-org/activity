@@ -257,6 +257,9 @@ mod cryptoki_driver {
     use crate::signer::{SignerError, SignerRole};
 
     const MAX_PIN_FILE_BYTES: u64 = 4096;
+    /// Domain-separated message signed once at startup to verify the token's
+    /// private key matches the resolved public key and supports pure ML-DSA.
+    const PKCS11_STARTUP_PROBE_MSG: &[u8] = b"arkavo-mtc-pkcs11-startup-probe-v1\0";
 
     pub(super) struct CryptokiSession {
         _ctx: Pkcs11,
@@ -308,6 +311,7 @@ mod cryptoki_driver {
             let mut priv_template = vec![
                 Attribute::Class(ObjectClass::PRIVATE_KEY),
                 Attribute::KeyType(KeyType::ML_DSA),
+                Attribute::Sign(true),
                 Attribute::Label(config.key_label.as_bytes().to_vec()),
             ];
             if let Some(id) = &key_id_bytes {
@@ -318,38 +322,73 @@ mod cryptoki_driver {
                 .map_err(|_| SignerError::Backend("PKCS#11 private key search failed"))?;
             if priv_handles.len() != 1 {
                 return Err(SignerError::Backend(
-                    "PKCS#11 private key lookup must match exactly one ML-DSA key",
+                    "PKCS#11 private key lookup must match exactly one signing ML-DSA key",
                 ));
             }
             let key_handle = priv_handles[0];
 
-            // Enforce non-extractable private key and exact role parameter set.
+            // Fail closed on every key-custody attribute: cryptoki's get_attributes
+            // silently skips attributes the token marks unavailable, so every
+            // required attribute must be explicitly present with its expected value.
             let attrs = session
                 .get_attributes(
                     key_handle,
-                    &[AttributeType::Extractable, AttributeType::ParameterSet],
+                    &[
+                        AttributeType::Sensitive,
+                        AttributeType::Extractable,
+                        AttributeType::AlwaysSensitive,
+                        AttributeType::NeverExtractable,
+                        AttributeType::ParameterSet,
+                    ],
                 )
                 .map_err(|_| SignerError::Backend("PKCS#11 get_attributes failed"))?;
+            let mut sensitive: Option<bool> = None;
+            let mut extractable: Option<bool> = None;
+            let mut always_sensitive: Option<bool> = None;
+            let mut never_extractable: Option<bool> = None;
+            let mut param_level: Option<MlDsaLevel> = None;
             for attr in attrs {
                 match attr {
-                    Attribute::Extractable(true) => {
-                        return Err(SignerError::Backend(
-                            "PKCS#11 private key must be non-extractable (CKA_EXTRACTABLE=false)",
-                        ));
-                    }
+                    Attribute::Sensitive(v) => sensitive = Some(v),
+                    Attribute::Extractable(v) => extractable = Some(v),
+                    Attribute::AlwaysSensitive(v) => always_sensitive = Some(v),
+                    Attribute::NeverExtractable(v) => never_extractable = Some(v),
                     Attribute::ParameterSet(param) => {
-                        let actual = param_set_to_level(MlDsaParameterSetType::from(param))?;
-                        let expected = role.level();
-                        if actual != expected {
-                            return Err(SignerError::Level {
-                                role,
-                                expected,
-                                actual,
-                            });
-                        }
+                        param_level = Some(param_set_to_level(MlDsaParameterSetType::from(param))?);
                     }
                     _ => {}
                 }
+            }
+            if sensitive != Some(true) {
+                return Err(SignerError::Backend(
+                    "PKCS#11 private key must have CKA_SENSITIVE=true",
+                ));
+            }
+            if extractable != Some(false) {
+                return Err(SignerError::Backend(
+                    "PKCS#11 private key must have CKA_EXTRACTABLE=false",
+                ));
+            }
+            if always_sensitive != Some(true) {
+                return Err(SignerError::Backend(
+                    "PKCS#11 private key must have CKA_ALWAYS_SENSITIVE=true",
+                ));
+            }
+            if never_extractable != Some(true) {
+                return Err(SignerError::Backend(
+                    "PKCS#11 private key must have CKA_NEVER_EXTRACTABLE=true",
+                ));
+            }
+            let actual = param_level.ok_or(SignerError::Backend(
+                "PKCS#11 private key missing CKA_PARAMETER_SET",
+            ))?;
+            let expected = role.level();
+            if actual != expected {
+                return Err(SignerError::Level {
+                    role,
+                    expected,
+                    actual,
+                });
             }
 
             let expected_spki = match &config.spki_pem {
@@ -377,12 +416,29 @@ mod cryptoki_driver {
                 }
             };
 
-            Ok(Self {
+            let opened = Self {
                 _ctx: ctx,
                 session: Mutex::new(session),
                 key_handle,
                 public_key,
-            })
+            };
+
+            // Probe-sign at startup so a mismatched public key or broken pure
+            // ML-DSA mechanism fails closed at boot instead of at runtime.
+            let probe_sig = opened.sign_pure_ml_dsa(PKCS11_STARTUP_PROBE_MSG)?;
+            if probe_sig.len() != role.level().signature_len() {
+                return Err(SignerError::SignatureLength);
+            }
+            opened
+                .public_key
+                .verify(PKCS11_STARTUP_PROBE_MSG, &probe_sig)
+                .map_err(|_| {
+                    SignerError::Backend(
+                        "PKCS#11 startup probe signature did not verify against public key",
+                    )
+                })?;
+
+            Ok(opened)
         }
     }
 

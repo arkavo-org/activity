@@ -3,6 +3,8 @@
 //! All tables enforce `#[serde(deny_unknown_fields)]` so typos or obsolete keys
 //! fail closed at startup. CLI flags override individual fields from the file.
 
+use std::fs::File;
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::signer::{KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
 
 /// Maximum TOML configuration file size accepted on startup.
-const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
+const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
 
 /// Why a TOML configuration file could not be read or parsed.
 #[derive(Debug, thiserror::Error)]
@@ -114,11 +116,16 @@ impl MirrorFileConfig {
     /// Fails if the file cannot be read, exceeds [`MAX_CONFIG_FILE_BYTES`], or
     /// fails strict TOML deserialization.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let bytes = std::fs::read(path).map_err(|source| ConfigError::Io {
+        let io = |source| ConfigError::Io {
             path: path.display().to_string(),
             source,
-        })?;
-        if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        };
+        let file = File::open(path).map_err(io)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(io)?;
+        if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
             return Err(ConfigError::TooLarge);
         }
         let text = String::from_utf8(bytes).map_err(|_| ConfigError::Io {

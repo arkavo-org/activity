@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 /// Maximum size in bytes accepted when reading a private key or secret file.
 pub const MAX_PRIVATE_KEY_FILE_BYTES: u64 = 64 * 1024;
 /// Maximum size in bytes accepted when reading a public key PEM file.
-const MAX_PUBLIC_KEY_FILE_BYTES: usize = 64 * 1024;
+const MAX_PUBLIC_KEY_FILE_BYTES: u64 = 64 * 1024;
 /// Length of an ML-DSA-44 checkpoint cosignature blob (`BE u64 timestamp || 2420-byte sig`).
 const CHECKPOINT_COSIGNATURE_LEN: usize = 8 + 2420;
 
@@ -237,11 +237,16 @@ impl MlDsaPublicKey {
     /// # Errors
     /// Fails on I/O, oversized file, invalid UTF-8, or invalid SPKI PEM.
     pub fn load_spki_pem_file(path: &Path) -> Result<Self, KeyError> {
-        let bytes = std::fs::read(path).map_err(|source| KeyError::Io {
+        let io = |source| KeyError::Io {
             path: path.display().to_string(),
             source,
-        })?;
-        if bytes.len() > MAX_PUBLIC_KEY_FILE_BYTES {
+        };
+        let file = File::open(path).map_err(io)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PUBLIC_KEY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(io)?;
+        if bytes.len() as u64 > MAX_PUBLIC_KEY_FILE_BYTES {
             return Err(KeyError::Encoding("public key file too large"));
         }
         let text = String::from_utf8(bytes)
@@ -672,7 +677,9 @@ pub fn open_private_file(path: &Path, max_bytes: u64) -> Result<File, KeyError> 
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut opts = OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK prevents hanging on a FIFO before fstat verifies S_ISREG.
+        opts.read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = opts.open(path).map_err(|source| {
             if source.raw_os_error() == Some(libc::ELOOP) {
                 KeyError::Permissions(path.display().to_string())

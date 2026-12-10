@@ -1,14 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use crate::config::MirrorFileConfig;
+use crate::config::{ConfigError, MirrorFileConfig};
 use crate::keys::{
     KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey, SubtreeV1Verifier, write_private_file,
 };
 use crate::signer::{
-    CommandKmsUnwrapper, EnvelopeSealedSigner, FileKekUnwrapper, MIN_PBKDF2_ITERATIONS,
-    MockPkcs11Session, Pkcs11Signer, Signer, SignerBackend, SignerError, SignerRole,
-    SoftwareSigner, require_distinct_spkis, seal_key_with_kms_dek, seal_key_with_passphrase,
-    wrap_dek_with_kek, write_envelope_file,
+    CommandKmsUnwrapper, EnvelopeSealedSigner, FileKekUnwrapper, KmsEnvelopeConfig,
+    MAX_PBKDF2_ITERATIONS, MIN_PBKDF2_ITERATIONS, MockPkcs11Session, Pkcs11Signer, Signer,
+    SignerBackend, SignerConfig, SignerError, SignerRole, SoftwareSigner, open_signer,
+    require_distinct_spkis, seal_key_with_kms_dek, seal_key_with_passphrase, wrap_dek_with_kek,
+    write_envelope_file,
 };
 use crate::tree::{self, MapReader};
 use crate::{
@@ -1683,4 +1684,252 @@ envelope_path = "/tmp/env.json"
 bogus = 123
 "#;
     assert!(MirrorFileConfig::from_toml_str(bad_nested).is_err());
+
+    // Oversized TOML config and public SPKI PEM files are rejected via bounded reads.
+    let dir = tempfile::tempdir().unwrap();
+    let big_toml = dir.path().join("huge.toml");
+    fs::write(&big_toml, vec![b'#'; 300 * 1024]).unwrap();
+    assert!(matches!(
+        MirrorFileConfig::load(&big_toml),
+        Err(ConfigError::TooLarge)
+    ));
+    let big_spki = dir.path().join("huge.spki.pem");
+    fs::write(&big_spki, vec![b'A'; 70 * 1024]).unwrap();
+    assert!(matches!(
+        MlDsaPublicKey::load_spki_pem_file(&big_spki),
+        Err(KeyError::Encoding(_))
+    ));
+}
+
+#[tokio::test]
+async fn retiring_ca_key_reports_clear_error_and_same_size_resign_enables_zero_downtime_retirement()
+{
+    let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+    let ca_key_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+    let ca_key_b = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+
+    let mirror_signer: Arc<dyn Signer> =
+        Arc::new(SoftwareSigner::from_key(SignerRole::MirrorCosigner, mirror_key).unwrap());
+    let ca_name = KeyName::new(CA_COSIGNER_NAME.to_owned()).unwrap();
+    let verifier_b = SubtreeV1Verifier::new(ca_name, ca_key_b.public_key().clone()).unwrap();
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let public_dir = root_dir.path().join("public");
+    let ticket_key = root_dir.path().join("private/ticket.key");
+    let checkpoint_url = format!("/mtc/{}/checkpoint", origin_hash(LOG_ORIGIN));
+
+    let (entries, root_16, hashes) = build_log(16);
+
+    // Phase 1: Commit size 16 under Key A.
+    let handle_p1 = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        LOG_ORIGIN,
+        Arc::clone(&mirror_signer),
+        vec![ca_key_a.public_key().clone()],
+    )
+    .unwrap();
+    push_tree_with_ca(
+        &handle_p1.router(),
+        &ca_key_a,
+        &entries,
+        &hashes,
+        0,
+        16,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    drop(handle_p1);
+
+    // Prematurely retiring Key A before Key B has re-signed/advanced fails with
+    // the dedicated rotation-order diagnostic rather than a generic Corrupt error.
+    let err = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        LOG_ORIGIN,
+        Arc::clone(&mirror_signer),
+        vec![ca_key_b.public_key().clone()],
+    )
+    .err()
+    .expect("retiring key A before re-sign must fail");
+    assert!(matches!(
+        err,
+        MirrorError::PersistedCheckpointUntrustedCa { file: "checkpoint" }
+    ));
+
+    // Phase 2 (overlap window): Add Key B, re-sign the SAME size-16 checkpoint
+    // under Key B without adding new entries, and republish via empty add-entries.
+    let handle_p2 = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        LOG_ORIGIN,
+        Arc::clone(&mirror_signer),
+        vec![ca_key_a.public_key().clone(), ca_key_b.public_key().clone()],
+    )
+    .unwrap();
+    let app_p2 = handle_p2.router();
+    let text_16 = CheckpointText::new(LOG_ORIGIN, 16, root_16, &[]).unwrap();
+    let sig_b = sign_ca_checkpoint(&ca_key_b, CA_TIMESTAMP_SECS + 10, &text_16);
+    let note_b = Note::new(&text_16.to_bytes(), &[sig_b]).unwrap();
+    let add_cp = serialize_add_checkpoint_request(16, &[], &note_b).unwrap();
+    let (status, _, _) = send(&app_p2, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &app_p2,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            upload_for(16, 16, &[], &[]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    drop(app_p2);
+    drop(handle_p2);
+
+    // Phase 3: Now retiring Key A succeeds cleanly with zero new entries.
+    let handle_p3 = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        LOG_ORIGIN,
+        Arc::clone(&mirror_signer),
+        vec![ca_key_b.public_key().clone()],
+    )
+    .unwrap();
+    let (status, _, published) = send(&handle_p3.router(), get(&checkpoint_url)).await;
+    assert_eq!(status, StatusCode::OK);
+    Note::from_bytes(&published)
+        .unwrap()
+        .verify(&VerifierList::new(vec![Box::new(verifier_b)]))
+        .unwrap();
+}
+
+#[test]
+fn envelope_and_private_file_edge_cases_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+
+    // PBKDF2 iterations above MAX_PBKDF2_ITERATIONS are refused on seal and unseal.
+    assert!(matches!(
+        seal_key_with_passphrase(
+            SignerRole::MirrorCosigner,
+            &mirror_key,
+            b"secret",
+            MAX_PBKDF2_ITERATIONS + 1,
+        ),
+        Err(SignerError::Backend(_))
+    ));
+    let mut env = seal_key_with_passphrase(
+        SignerRole::MirrorCosigner,
+        &mirror_key,
+        b"secret",
+        MIN_PBKDF2_ITERATIONS,
+    )
+    .unwrap();
+    if let crate::signer::WrapMetadata::PassphrasePbkdf2 { iterations, .. } = &mut env.wrap {
+        *iterations = MAX_PBKDF2_ITERATIONS + 1;
+    }
+    assert!(matches!(
+        EnvelopeSealedSigner::from_envelope_with_passphrase(
+            SignerRole::MirrorCosigner,
+            &env,
+            b"secret",
+        ),
+        Err(SignerError::Backend(_))
+    ));
+
+    // Relative program path in CommandKmsUnwrapper is refused.
+    let kek = [0x55u8; 32];
+    let dek = [0x66u8; 32];
+    let wrapped = wrap_dek_with_kek(&kek, "kms-key", &dek).unwrap();
+    let kms_env = seal_key_with_kms_dek(
+        SignerRole::MirrorCosigner,
+        &mirror_key,
+        "local-kek",
+        "kms-key",
+        &dek,
+        &wrapped,
+    )
+    .unwrap();
+    let kms_env_path = dir.path().join("kms.sealed.json");
+    write_envelope_file(&kms_env_path, &kms_env).unwrap();
+
+    let rel_cmd = CommandKmsUnwrapper::new(Path::new("sh").to_path_buf(), vec![], true);
+    assert!(matches!(
+        EnvelopeSealedSigner::open_with_unwrapper(
+            SignerRole::MirrorCosigner,
+            &kms_env_path,
+            &rel_cmd,
+        ),
+        Err(SignerError::Backend(_))
+    ));
+
+    // open_signer rejects zero or multiple kms-envelope unwrapper modes.
+    let empty_cfg = SignerConfig::KmsEnvelope(KmsEnvelopeConfig {
+        envelope_path: kms_env_path.clone(),
+        passphrase_file: None,
+        kek_file: None,
+        kms_command: None,
+        kms_args: vec![],
+        kms_base64_output: false,
+    });
+    assert!(matches!(
+        open_signer(SignerRole::MirrorCosigner, &empty_cfg),
+        Err(SignerError::Backend(_))
+    ));
+
+    let dup_cfg = SignerConfig::KmsEnvelope(KmsEnvelopeConfig {
+        envelope_path: kms_env_path.clone(),
+        passphrase_file: Some(dir.path().join("p")),
+        kek_file: Some(dir.path().join("k")),
+        kms_command: None,
+        kms_args: vec![],
+        kms_base64_output: false,
+    });
+    assert!(matches!(
+        open_signer(SignerRole::MirrorCosigner, &dup_cfg),
+        Err(SignerError::Backend(_))
+    ));
+
+    // KEK file bad permissions, symlink, and FIFO at private key path all fail closed without hanging.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let kek_path = dir.path().join("kek.bin");
+        write_private_file(&kek_path, &kek).unwrap();
+        fs::set_permissions(&kek_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            EnvelopeSealedSigner::open_with_unwrapper(
+                SignerRole::MirrorCosigner,
+                &kms_env_path,
+                &FileKekUnwrapper::new(kek_path.clone()),
+            ),
+            Err(SignerError::Key(KeyError::Permissions(_)))
+        ));
+        fs::set_permissions(&kek_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let kek_link = dir.path().join("kek.link");
+        symlink(&kek_path, &kek_link).unwrap();
+        assert!(matches!(
+            EnvelopeSealedSigner::open_with_unwrapper(
+                SignerRole::MirrorCosigner,
+                &kms_env_path,
+                &FileKekUnwrapper::new(kek_link),
+            ),
+            Err(SignerError::Key(KeyError::Permissions(_)))
+        ));
+
+        // FIFO at private key path must fail immediately via O_NONBLOCK + !is_file().
+        let fifo_path = dir.path().join("key.fifo");
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(matches!(
+            SoftwareSigner::open(SignerRole::MirrorCosigner, &fifo_path),
+            Err(SignerError::Key(KeyError::Permissions(_)))
+        ));
+    }
 }

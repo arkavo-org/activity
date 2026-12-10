@@ -10,7 +10,8 @@ use activity_mtc::keys::{MAX_PRIVATE_KEY_FILE_BYTES, extract_cert_spki_der, read
 use activity_mtc::{
     ConfigError, KeyError, KmsEnvelopeConfig, LOG_ORIGIN, MirrorError, MirrorFileConfig,
     MirrorHandle, MlDsaKey, MlDsaLevel, MlDsaPublicKey, Pkcs11Config, SignerBackend, SignerConfig,
-    SignerError, SignerRole, open_signer, require_distinct_spkis,
+    SignerError, SignerRole, check_private_dir_permissions, ensure_path_outside_dir, open_signer,
+    require_distinct_spkis,
 };
 use axum::serve;
 use axum_server::tls_rustls::RustlsConfig;
@@ -20,17 +21,18 @@ use rustls::SignatureScheme;
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use std::io::{ErrorKind, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read as _, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::{fs, io};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
 
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8701);
+const MAX_TLS_CERT_PEM_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
@@ -104,8 +106,8 @@ struct Args {
     mirror_kms_args: Vec<String>,
 
     /// Whether `--mirror-kms-command` prints standard base64 DEK to stdout.
-    #[arg(long, default_value_t = false)]
-    mirror_kms_base64_output: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    mirror_kms_base64_output: Option<bool>,
 
     /// PKCS#11 shared library path when `--mirror-signer-backend pkcs11`.
     #[arg(long)]
@@ -163,19 +165,20 @@ struct Args {
     #[arg(long)]
     tls_key: Option<PathBuf>,
 
-    /// Explicit dev/test mode (loopback listeners only; permits `software` signer).
-    #[arg(long, default_value_t = false)]
-    dev_mode: bool,
+    /// Explicit dev/test mode (loopback listeners only; permits local software/file signers).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    dev_mode: Option<bool>,
 
-    /// Explicit production opt-in permitting `software` signer outside `--dev-mode`.
-    #[arg(long, default_value_t = false)]
-    allow_software_signer_in_production: bool,
+    /// Explicit production opt-in permitting local software/file signers outside `--dev-mode`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    allow_software_signer_in_production: Option<bool>,
 }
 
 #[derive(Debug)]
 struct ResolvedConfig {
     dir: PathBuf,
     ticket_key_path: PathBuf,
+    private_state_dir: Option<PathBuf>,
     origin: String,
     signer: SignerConfig,
     ca_public_paths: Vec<PathBuf>,
@@ -265,7 +268,7 @@ fn resolve_config(
             "--dir (or TOML `dir`) is required",
         ))?;
 
-    let ticket_key_path = resolve_ticket_key_path(args, file_cfg)?;
+    let (ticket_key_path, private_state_dir) = resolve_ticket_key_path(args, file_cfg)?;
 
     let origin = args
         .origin
@@ -273,11 +276,11 @@ fn resolve_config(
         .or_else(|| file_cfg.origin.clone())
         .unwrap_or_else(|| LOG_ORIGIN.to_owned());
 
-    let dev_mode = args.dev_mode || file_cfg.dev_mode.unwrap_or(false);
-    let allow_software_signer_in_production = args.allow_software_signer_in_production
-        || file_cfg
-            .allow_software_signer_in_production
-            .unwrap_or(false);
+    let dev_mode = args.dev_mode.or(file_cfg.dev_mode).unwrap_or(false);
+    let allow_software_signer_in_production = args
+        .allow_software_signer_in_production
+        .or(file_cfg.allow_software_signer_in_production)
+        .unwrap_or(false);
 
     let listen = args.listen.or(file_cfg.listen).unwrap_or(DEFAULT_LISTEN);
     let public_listen = args.public_listen.or(file_cfg.public_listen);
@@ -315,12 +318,9 @@ fn resolve_config(
     }
 
     let signer = resolve_signer_config(args, file_cfg)?;
-    if signer.backend() == SignerBackend::Software
-        && !dev_mode
-        && !allow_software_signer_in_production
-    {
+    if signer.requires_production_opt_in() && !dev_mode && !allow_software_signer_in_production {
         return Err(StartupError::Validation(
-            "software signer backend is refused outside explicit --dev-mode unless --allow-software-signer-in-production is set; use pkcs11 or kms-envelope in production",
+            "local-disk signer (software or passphrase/KEK-file kms-envelope) is refused outside explicit --dev-mode unless --allow-software-signer-in-production is set; use pkcs11 or kms-envelope with kms_command in production",
         ));
     }
 
@@ -345,6 +345,7 @@ fn resolve_config(
     Ok(ResolvedConfig {
         dir,
         ticket_key_path,
+        private_state_dir,
         origin,
         signer,
         ca_public_paths,
@@ -359,28 +360,57 @@ fn resolve_config(
 fn resolve_ticket_key_path(
     args: &Args,
     file_cfg: &MirrorFileConfig,
-) -> Result<PathBuf, StartupError> {
+) -> Result<(PathBuf, Option<PathBuf>), StartupError> {
     if args.ticket_key.is_some() && args.private_state_dir.is_some() {
         return Err(StartupError::Validation(
             "--ticket-key and --private-state-dir are mutually exclusive",
         ));
     }
     if let Some(path) = &args.ticket_key {
-        return Ok(path.clone());
+        return Ok((path.clone(), None));
     }
     if let Some(dir) = &args.private_state_dir {
-        return Ok(dir.join("ticket.key"));
+        return Ok((dir.join("ticket.key"), Some(dir.clone())));
     }
     match (&file_cfg.ticket_key, &file_cfg.private_state_dir) {
         (Some(_), Some(_)) => Err(StartupError::Validation(
             "TOML `ticket_key` and `private_state_dir` are mutually exclusive",
         )),
-        (Some(path), None) => Ok(path.clone()),
-        (None, Some(dir)) => Ok(dir.join("ticket.key")),
+        (Some(path), None) => Ok((path.clone(), None)),
+        (None, Some(dir)) => Ok((dir.join("ticket.key"), Some(dir.clone()))),
         (None, None) => Err(StartupError::Validation(
             "either --ticket-key or --private-state-dir (outside --dir) is required",
         )),
     }
+}
+
+fn has_software_flags(args: &Args, file_cfg: &MirrorFileConfig) -> bool {
+    args.mirror_key.is_some()
+        || args.mirror_seed.is_some()
+        || file_cfg.mirror_key.is_some()
+        || file_cfg.mirror_seed.is_some()
+}
+
+fn has_envelope_flags(args: &Args, file_cfg: &MirrorFileConfig) -> bool {
+    args.mirror_envelope.is_some()
+        || args.mirror_passphrase_file.is_some()
+        || args.mirror_kek_file.is_some()
+        || args.mirror_kms_command.is_some()
+        || !args.mirror_kms_args.is_empty()
+        || args.mirror_kms_base64_output.is_some()
+        || file_cfg.mirror_signer_envelope.is_some()
+}
+
+fn has_pkcs11_flags(args: &Args, file_cfg: &MirrorFileConfig) -> bool {
+    args.mirror_pkcs11_module.is_some()
+        || args.mirror_pkcs11_slot_id.is_some()
+        || args.mirror_pkcs11_token_label.is_some()
+        || args.mirror_pkcs11_key_label.is_some()
+        || args.mirror_pkcs11_key_id_hex.is_some()
+        || args.mirror_pkcs11_pin_file.is_some()
+        || args.mirror_pkcs11_pin_env.is_some()
+        || args.mirror_pkcs11_spki_pem.is_some()
+        || file_cfg.mirror_signer_pkcs11.is_some()
 }
 
 fn resolve_signer_config(
@@ -396,6 +426,11 @@ fn resolve_signer_config(
 
     match backend {
         SignerBackend::Software => {
+            if has_envelope_flags(args, file_cfg) || has_pkcs11_flags(args, file_cfg) {
+                return Err(StartupError::Validation(
+                    "conflicting signer options for non-selected backend with software signer",
+                ));
+            }
             if args.mirror_key.is_some() && args.mirror_seed.is_some() {
                 return Err(StartupError::Validation(
                     "--mirror-key and --mirror-seed are mutually exclusive",
@@ -419,6 +454,11 @@ fn resolve_signer_config(
             }
         }
         SignerBackend::KmsEnvelope => {
+            if has_software_flags(args, file_cfg) || has_pkcs11_flags(args, file_cfg) {
+                return Err(StartupError::Validation(
+                    "conflicting signer options for non-selected backend with kms-envelope signer",
+                ));
+            }
             let base = file_cfg.mirror_signer_envelope.as_ref();
             let envelope_path = args
                 .mirror_envelope
@@ -444,8 +484,9 @@ fn resolve_signer_config(
             } else {
                 base.map(|c| c.kms_args.clone()).unwrap_or_default()
             };
-            let kms_base64_output =
-                args.mirror_kms_base64_output || base.is_some_and(|c| c.kms_base64_output);
+            let kms_base64_output = args
+                .mirror_kms_base64_output
+                .unwrap_or_else(|| base.is_some_and(|c| c.kms_base64_output));
             Ok(SignerConfig::KmsEnvelope(KmsEnvelopeConfig {
                 envelope_path,
                 passphrase_file,
@@ -456,6 +497,11 @@ fn resolve_signer_config(
             }))
         }
         SignerBackend::Pkcs11 => {
+            if has_software_flags(args, file_cfg) || has_envelope_flags(args, file_cfg) {
+                return Err(StartupError::Validation(
+                    "conflicting signer options for non-selected backend with pkcs11 signer",
+                ));
+            }
             let base = file_cfg.mirror_signer_pkcs11.as_ref();
             let module_path = args
                 .mirror_pkcs11_module
@@ -508,15 +554,50 @@ fn resolve_signer_config(
     }
 }
 
+fn ensure_all_private_files_outside_public_dir(
+    resolved: &ResolvedConfig,
+) -> Result<(), StartupError> {
+    let dir = &resolved.dir;
+    if let Some(private_dir) = &resolved.private_state_dir {
+        ensure_path_outside_dir(dir, private_dir)?;
+        check_private_dir_permissions(private_dir)?;
+    }
+    match &resolved.signer {
+        SignerConfig::Software { path } | SignerConfig::SoftwareSeed { path } => {
+            ensure_path_outside_dir(dir, path)?;
+        }
+        SignerConfig::KmsEnvelope(cfg) => {
+            ensure_path_outside_dir(dir, &cfg.envelope_path)?;
+            if let Some(pass) = &cfg.passphrase_file {
+                ensure_path_outside_dir(dir, pass)?;
+            }
+            if let Some(kek) = &cfg.kek_file {
+                ensure_path_outside_dir(dir, kek)?;
+            }
+        }
+        SignerConfig::Pkcs11(cfg) => {
+            if let Some(pin) = &cfg.pin_file {
+                ensure_path_outside_dir(dir, pin)?;
+            }
+        }
+    }
+    if let Some(tls) = &resolved.tls {
+        ensure_path_outside_dir(dir, &tls.key)?;
+    }
+    Ok(())
+}
+
 fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError> {
-    if resolved.signer.backend() == SignerBackend::Software
+    if resolved.signer.requires_production_opt_in()
         && !resolved.dev_mode
         && resolved.allow_software_signer_in_production
     {
         tracing::warn!(
-            "running mirror cosigner with software backend in production via --allow-software-signer-in-production"
+            "running mirror cosigner with local-disk signer in production via --allow-software-signer-in-production"
         );
     }
+
+    ensure_all_private_files_outside_public_dir(resolved)?;
 
     let mirror_signer = open_signer(SignerRole::MirrorCosigner, &resolved.signer)?;
     let ca_keys = load_ca_keys(&resolved.ca_public_paths)?;
@@ -632,7 +713,15 @@ fn load_tls(
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = aws_lc_rs::default_provider().install_default();
     }
-    let cert_pem = fs::read(cert_path)?;
+    let mut cert_pem = Vec::new();
+    File::open(cert_path)?
+        .take(MAX_TLS_CERT_PEM_BYTES.saturating_add(1))
+        .read_to_end(&mut cert_pem)?;
+    if cert_pem.len() as u64 > MAX_TLS_CERT_PEM_BYTES {
+        return Err(
+            io::Error::new(ErrorKind::InvalidData, "tls certificate file too large").into(),
+        );
+    }
     // Enforce strict 0600 + O_NOFOLLOW on TLS private key file.
     let key_pem = read_private_bytes(key_path, MAX_PRIVATE_KEY_FILE_BYTES)?;
     let certs = CertificateDer::pem_slice_iter(&cert_pem)
@@ -688,8 +777,21 @@ mod tests {
     use super::*;
     use activity_mtc::keys::{pem_encode, write_private_file};
     use activity_mtc::signer::{
-        MIN_PBKDF2_ITERATIONS, seal_key_with_passphrase, write_envelope_file,
+        MIN_PBKDF2_ITERATIONS, seal_key_with_kms_dek, seal_key_with_passphrase, wrap_dek_with_kek,
+        write_envelope_file,
     };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use std::fs;
+
+    fn create_private_dir(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
 
     fn write_spki_pem(path: &Path, key: &MlDsaPublicKey) {
         fs::write(path, key.to_spki_pem()).unwrap();
@@ -817,14 +919,49 @@ mod tests {
         ])
         .unwrap();
         resolve_config(&opt_in, &MirrorFileConfig::default()).unwrap();
+
+        // CLI `--dev-mode=false` overrides TOML `dev_mode = true`.
+        let toml_dev = MirrorFileConfig::from_toml_str(
+            r#"
+dir = "/tmp/mtcd-public"
+ticket_key = "/tmp/mtcd-private/ticket.key"
+mirror_key = "/tmp/mtcd-private/mirror.pem"
+ca_public_keys = ["/tmp/mtcd-public/ca.spki.pem"]
+dev_mode = true
+"#,
+        )
+        .unwrap();
+        let override_off = Args::try_parse_from(["activity-mtcd", "--dev-mode=false"]).unwrap();
+        assert!(resolve_config(&override_off, &toml_dev).is_err());
+
+        // Cross-backend conflicting flags are rejected.
+        let conflicting = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            "/tmp/mtcd-public",
+            "--ticket-key",
+            "/tmp/mtcd-private/ticket.key",
+            "--mirror-signer-backend",
+            "pkcs11",
+            "--mirror-pkcs11-module",
+            "/usr/lib/libsofthsm2.so",
+            "--mirror-pkcs11-key-label",
+            "mirror",
+            "--mirror-key",
+            "/tmp/mtcd-private/mirror.pem",
+            "--ca-public",
+            "/tmp/mtcd-public/ca.spki.pem",
+        ])
+        .unwrap();
+        assert!(resolve_config(&conflicting, &MirrorFileConfig::default()).is_err());
     }
 
     #[test]
-    fn kms_envelope_allowed_in_production_and_opens_runtime_from_toml() {
+    fn kms_envelope_production_gate_and_toml_startup() {
         let dir = tempfile::tempdir().unwrap();
         let public_dir = dir.path().join("public");
         let private_dir = dir.path().join("private");
-        fs::create_dir_all(&private_dir).unwrap();
+        create_private_dir(&private_dir);
 
         let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
         let ca_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
@@ -850,7 +987,8 @@ mod tests {
         write_spki_pem(&ca_b_path, ca_b.public_key());
         write_spki_pem(&log_op_path, log_op.public_key());
 
-        let toml_text = format!(
+        // Local passphrase-file kms-envelope on 0.0.0.0 is refused without opt-in (M1).
+        let toml_local_pass = format!(
             r#"
 dir = "{}"
 private_state_dir = "{}"
@@ -871,13 +1009,72 @@ passphrase_file = "{}"
             env_path.display(),
             pass_path.display(),
         );
-        let file_cfg = MirrorFileConfig::from_toml_str(&toml_text).unwrap();
+        let file_cfg = MirrorFileConfig::from_toml_str(&toml_local_pass).unwrap();
         let args = Args::try_parse_from(["activity-mtcd"]).unwrap();
-        let resolved = resolve_config(&args, &file_cfg).unwrap();
+        assert!(matches!(
+            resolve_config(&args, &file_cfg),
+            Err(StartupError::Validation(_))
+        ));
+
+        // Explicit production opt-in permits local passphrase-file kms-envelope.
+        let args_opt_in =
+            Args::try_parse_from(["activity-mtcd", "--allow-software-signer-in-production"])
+                .unwrap();
+        let resolved = resolve_config(&args_opt_in, &file_cfg).unwrap();
         let opened = open_runtime(&resolved).unwrap();
         assert_eq!(opened.handle.mirror_public_key(), *mirror_key.public_key());
         assert!(!public_dir.join("ticket.key").exists());
         assert!(private_dir.join("ticket.key").exists());
+
+        // External kms_command kms-envelope is allowed on 0.0.0.0 WITHOUT opt-in!
+        #[cfg(unix)]
+        {
+            let kek = [0x33u8; 32];
+            let dek = [0x44u8; 32];
+            let wrapped = wrap_dek_with_kek(&kek, "kms-prod-key", &dek).unwrap();
+            let kms_env = seal_key_with_kms_dek(
+                SignerRole::MirrorCosigner,
+                &mirror_key,
+                "aws-kms",
+                "kms-prod-key",
+                &dek,
+                &wrapped,
+            )
+            .unwrap();
+            let kms_env_path = private_dir.join("mirror-kms.sealed.json");
+            write_envelope_file(&kms_env_path, &kms_env).unwrap();
+            let dek_b64 = STANDARD.encode(dek);
+            let toml_kms_cmd = format!(
+                r#"
+dir = "{}"
+private_state_dir = "{}"
+mirror_signer_backend = "kms-envelope"
+ca_public_keys = ["{}", "{}"]
+log_operator_spki = "{}"
+listen = "0.0.0.0:8701"
+
+[mirror_signer_envelope]
+envelope_path = "{}"
+kms_command = "/bin/sh"
+kms_args = ["-c", "printf '%s' '{}'"]
+kms_base64_output = true
+"#,
+                public_dir.display(),
+                private_dir.display(),
+                ca_a_path.display(),
+                ca_b_path.display(),
+                log_op_path.display(),
+                kms_env_path.display(),
+                dek_b64,
+            );
+            let kms_cfg = MirrorFileConfig::from_toml_str(&toml_kms_cmd).unwrap();
+            let resolved_kms = resolve_config(&args, &kms_cfg).unwrap();
+            let opened_kms = open_runtime(&resolved_kms).unwrap();
+            assert_eq!(
+                opened_kms.handle.mirror_public_key(),
+                *mirror_key.public_key()
+            );
+        }
     }
 
     #[test]
@@ -885,7 +1082,7 @@ passphrase_file = "{}"
         let dir = tempfile::tempdir().unwrap();
         let public_dir = dir.path().join("public");
         let private_dir = dir.path().join("private");
-        fs::create_dir_all(&private_dir).unwrap();
+        create_private_dir(&private_dir);
 
         let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
         let ca_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
@@ -1006,24 +1203,53 @@ passphrase_file = "{}"
         let resolved = resolve_config(&args_ok, &MirrorFileConfig::default()).unwrap();
         open_runtime(&resolved).unwrap();
 
-        // Loose permissions on TLS private key -> refused.
+        // Loose permissions or symlink on TLS private key -> refused.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{PermissionsExt, symlink};
             fs::set_permissions(&tls_key_ok, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(matches!(
                 open_runtime(&resolved),
+                Err(StartupError::Key(KeyError::Permissions(_)))
+            ));
+            fs::set_permissions(&tls_key_ok, fs::Permissions::from_mode(0o600)).unwrap();
+            let tls_key_link = private_dir.join("tls-ok.link.pem");
+            symlink(&tls_key_ok, &tls_key_link).unwrap();
+            let args_tls_link = Args::try_parse_from([
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-key",
+                mirror_path.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--public-listen",
+                "127.0.0.1:8700",
+                "--tls-cert",
+                tls_cert_ok.to_str().unwrap(),
+                "--tls-key",
+                tls_key_link.to_str().unwrap(),
+                "--dev-mode",
+            ])
+            .unwrap();
+            let resolved_link =
+                resolve_config(&args_tls_link, &MirrorFileConfig::default()).unwrap();
+            assert!(matches!(
+                open_runtime(&resolved_link),
                 Err(StartupError::Key(KeyError::Permissions(_)))
             ));
         }
     }
 
     #[test]
-    fn refuses_missing_or_in_dir_ticket_key() {
+    fn refuses_private_files_in_public_dir_and_loose_private_state_dir() {
         let dir = tempfile::tempdir().unwrap();
         let public_dir = dir.path().join("public");
         let private_dir = dir.path().join("private");
-        fs::create_dir_all(&private_dir).unwrap();
+        fs::create_dir_all(&public_dir).unwrap();
+        create_private_dir(&private_dir);
         let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
         let ca_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
         let mirror_path = private_dir.join("mirror.pem");
@@ -1065,5 +1291,85 @@ passphrase_file = "{}"
             open_runtime(&resolved),
             Err(StartupError::Mirror(MirrorError::TicketKeyInPublicDir))
         ));
+
+        // --mirror-key inside --dir -> refused (M3).
+        let in_dir_mirror = public_dir.join("mirror.pem");
+        mirror_key.write_pem_file(&in_dir_mirror).unwrap();
+        let args_mirror_in_dir = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            in_dir_mirror.to_str().unwrap(),
+            "--ca-public",
+            ca_a_path.to_str().unwrap(),
+            "--dev-mode",
+        ])
+        .unwrap();
+        let resolved = resolve_config(&args_mirror_in_dir, &MirrorFileConfig::default()).unwrap();
+        assert!(matches!(
+            open_runtime(&resolved),
+            Err(StartupError::Mirror(MirrorError::PrivateFileInPublicDir(_)))
+        ));
+
+        // --tls-key inside --dir -> refused (M3).
+        let tls_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+        let in_dir_tls_key = public_dir.join("tls.key.pem");
+        let tls_cert = dir.path().join("tls.cert.pem");
+        tls_key.write_pem_file(&in_dir_tls_key).unwrap();
+        write_minimal_self_signed_ml_dsa_cert_pem(&tls_cert, &tls_key);
+        let args_tls_in_dir = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_a_path.to_str().unwrap(),
+            "--public-listen",
+            "127.0.0.1:8700",
+            "--tls-cert",
+            tls_cert.to_str().unwrap(),
+            "--tls-key",
+            in_dir_tls_key.to_str().unwrap(),
+            "--dev-mode",
+        ])
+        .unwrap();
+        let resolved = resolve_config(&args_tls_in_dir, &MirrorFileConfig::default()).unwrap();
+        assert!(matches!(
+            open_runtime(&resolved),
+            Err(StartupError::Mirror(MirrorError::PrivateFileInPublicDir(_)))
+        ));
+
+        // World/group-readable existing --private-state-dir -> refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let args_loose_dir = Args::try_parse_from([
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-key",
+                mirror_path.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--dev-mode",
+            ])
+            .unwrap();
+            let resolved = resolve_config(&args_loose_dir, &MirrorFileConfig::default()).unwrap();
+            assert!(matches!(
+                open_runtime(&resolved),
+                Err(StartupError::Mirror(MirrorError::Key(
+                    KeyError::Permissions(_)
+                )))
+            ));
+        }
     }
 }

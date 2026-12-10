@@ -151,6 +151,64 @@ fn parse_frontier(text: &str) -> Result<u64, MirrorError> {
     text.parse().map_err(|_| MirrorError::Corrupt("next-entry"))
 }
 
+/// Ensures `private_path` lies strictly outside `public_dir` (checking both
+/// canonicalized ancestor paths and lexically normalized absolute paths).
+///
+/// # Errors
+/// Returns [`MirrorError::PrivateFileInPublicDir`] if `private_path` resolves
+/// to or inside `public_dir`.
+pub fn ensure_path_outside_dir(public_dir: &Path, private_path: &Path) -> Result<(), MirrorError> {
+    if is_path_inside_dir(public_dir, private_path)? {
+        return Err(MirrorError::PrivateFileInPublicDir(
+            private_path.display().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that an existing private state directory is a real non-symlink
+/// directory inaccessible to group or others (`mode & 0o077 == 0`).
+///
+/// If `dir` does not yet exist, returns `Ok(())` (creation sets mode `0700`).
+///
+/// # Errors
+/// Fails closed if `dir` is a symlink, not a directory, or accessible to group/others.
+pub fn check_private_dir_permissions(dir: &Path) -> Result<(), MirrorError> {
+    match fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(MirrorError::Key(KeyError::Permissions(
+                    dir.display().to_string(),
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(MirrorError::Key(KeyError::Permissions(
+                        dir.display().to_string(),
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_path_inside_dir(public_dir: &Path, candidate: &Path) -> Result<bool, MirrorError> {
+    let canon_public = resolve_path_preserving_tail(public_dir)?;
+    let canon_candidate = resolve_path_preserving_tail(candidate)?;
+    if canon_candidate == canon_public || canon_candidate.starts_with(&canon_public) {
+        return Ok(true);
+    }
+    // Also check lexical absolute paths in case symlinks change later.
+    let abs_public = normalize_lexical(&std::path::absolute(public_dir)?);
+    let abs_candidate = normalize_lexical(&std::path::absolute(candidate)?);
+    Ok(abs_candidate == abs_public || abs_candidate.starts_with(&abs_public))
+}
+
 /// Ensures `ticket_key_path` is strictly outside `public_dir` (even through
 /// relative `..` segments or symlinks) and refuses startup if a legacy
 /// `ticket.key` still exists inside `public_dir`.
@@ -169,15 +227,7 @@ pub(crate) fn validate_ticket_key_path_outside_dir(
             "ticket key path must include a file name and parent directory",
         )));
     }
-    let canon_public = resolve_path_preserving_tail(public_dir)?;
-    let canon_ticket = resolve_path_preserving_tail(ticket_key_path)?;
-    if canon_ticket == canon_public || canon_ticket.starts_with(&canon_public) {
-        return Err(MirrorError::TicketKeyInPublicDir);
-    }
-    // Also check lexical absolute paths in case symlinks change later.
-    let abs_public = normalize_lexical(&std::path::absolute(public_dir)?);
-    let abs_ticket = normalize_lexical(&std::path::absolute(ticket_key_path)?);
-    if abs_ticket == abs_public || abs_ticket.starts_with(&abs_public) {
+    if is_path_inside_dir(public_dir, ticket_key_path)? {
         return Err(MirrorError::TicketKeyInPublicDir);
     }
     Ok(())

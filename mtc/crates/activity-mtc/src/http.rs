@@ -48,19 +48,21 @@ async fn add_checkpoint(
     if !identity_encoding(&headers) {
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    match handle.add_checkpoint(&body) {
-        Ok(AddCheckpoint::Stored) => empty(StatusCode::OK),
-        Ok(AddCheckpoint::UnknownOrigin) => empty(StatusCode::NOT_FOUND),
-        Ok(AddCheckpoint::Forbidden) => empty(StatusCode::FORBIDDEN),
-        Ok(AddCheckpoint::BadRequest) => empty(StatusCode::BAD_REQUEST),
-        Ok(AddCheckpoint::Unprocessable) => empty(StatusCode::UNPROCESSABLE_ENTITY),
-        Ok(AddCheckpoint::Conflict { size }) => typed(
+    let result = tokio::task::spawn_blocking(move || handle.add_checkpoint(&body)).await;
+    match result {
+        Ok(Ok(AddCheckpoint::Stored)) => empty(StatusCode::OK),
+        Ok(Ok(AddCheckpoint::UnknownOrigin)) => empty(StatusCode::NOT_FOUND),
+        Ok(Ok(AddCheckpoint::Forbidden)) => empty(StatusCode::FORBIDDEN),
+        Ok(Ok(AddCheckpoint::BadRequest)) => empty(StatusCode::BAD_REQUEST),
+        Ok(Ok(AddCheckpoint::Unprocessable)) => empty(StatusCode::UNPROCESSABLE_ENTITY),
+        Ok(Ok(AddCheckpoint::Conflict { size })) => typed(
             StatusCode::CONFLICT,
             CONTENT_TYPE_TLOG_SIZE,
             None,
             format!("{size}\n"),
         ),
-        Err(error) => internal(&error),
+        Ok(Err(error)) => internal(&error),
+        Err(join_err) => internal(&join_err),
     }
 }
 
@@ -69,31 +71,34 @@ async fn add_entries(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mut response = add_entries_inner(&handle, &headers, &body);
+    let mut response = add_entries_inner(handle, headers, body).await;
     insert(&mut response, header::ACCEPT_ENCODING, "gzip");
     response
 }
 
-fn add_entries_inner(handle: &MirrorHandle, headers: &HeaderMap, body: &[u8]) -> Response {
+async fn add_entries_inner(handle: MirrorHandle, headers: HeaderMap, body: Bytes) -> Response {
     if !is_octet_stream(headers.get(header::CONTENT_TYPE)) {
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let decoded = match decode_entries_body(headers, body, MAX_ENTRIES_BODY) {
-        Ok(bytes) => bytes,
-        Err(status) => return empty(status),
-    };
-    match handle.add_entries(&decoded) {
-        Ok(AddEntries::Signed(lines)) => typed(StatusCode::OK, PLAIN, None, lines),
-        Ok(AddEntries::Accepted(info)) => {
+    let result = tokio::task::spawn_blocking(move || {
+        let decoded = decode_entries_body(&headers, &body, MAX_ENTRIES_BODY)?;
+        Ok::<_, StatusCode>(handle.add_entries(&decoded))
+    })
+    .await;
+    match result {
+        Ok(Err(status)) => empty(status),
+        Ok(Ok(Ok(AddEntries::Signed(lines)))) => typed(StatusCode::OK, PLAIN, None, lines),
+        Ok(Ok(Ok(AddEntries::Accepted(info)))) => {
             typed(StatusCode::ACCEPTED, MIRROR_INFO_CONTENT_TYPE, None, info)
         }
-        Ok(AddEntries::Conflict(info)) => {
+        Ok(Ok(Ok(AddEntries::Conflict(info)))) => {
             typed(StatusCode::CONFLICT, MIRROR_INFO_CONTENT_TYPE, None, info)
         }
-        Ok(AddEntries::UnknownOrigin) => empty(StatusCode::NOT_FOUND),
-        Ok(AddEntries::BadRequest) => empty(StatusCode::BAD_REQUEST),
-        Ok(AddEntries::Unprocessable) => empty(StatusCode::UNPROCESSABLE_ENTITY),
-        Err(error) => internal(&error),
+        Ok(Ok(Ok(AddEntries::UnknownOrigin))) => empty(StatusCode::NOT_FOUND),
+        Ok(Ok(Ok(AddEntries::BadRequest))) => empty(StatusCode::BAD_REQUEST),
+        Ok(Ok(Ok(AddEntries::Unprocessable))) => empty(StatusCode::UNPROCESSABLE_ENTITY),
+        Ok(Ok(Err(error))) => internal(&error),
+        Err(join_err) => internal(&join_err),
     }
 }
 
@@ -105,13 +110,15 @@ async fn sign_subtree(
     if !identity_encoding(&headers) {
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    match handle.sign_subtree(&body) {
-        Ok(SignSubtree::Signed(signature)) => typed(StatusCode::OK, PLAIN, None, signature),
-        Ok(SignSubtree::UnknownOrigin) => empty(StatusCode::NOT_FOUND),
-        Ok(SignSubtree::Forbidden) => empty(StatusCode::FORBIDDEN),
-        Ok(SignSubtree::BadRequest) => empty(StatusCode::BAD_REQUEST),
-        Ok(SignSubtree::Unprocessable) => empty(StatusCode::UNPROCESSABLE_ENTITY),
-        Err(error) => internal(&error),
+    let result = tokio::task::spawn_blocking(move || handle.sign_subtree(&body)).await;
+    match result {
+        Ok(Ok(SignSubtree::Signed(signature))) => typed(StatusCode::OK, PLAIN, None, signature),
+        Ok(Ok(SignSubtree::UnknownOrigin)) => empty(StatusCode::NOT_FOUND),
+        Ok(Ok(SignSubtree::Forbidden)) => empty(StatusCode::FORBIDDEN),
+        Ok(Ok(SignSubtree::BadRequest)) => empty(StatusCode::BAD_REQUEST),
+        Ok(Ok(SignSubtree::Unprocessable)) => empty(StatusCode::UNPROCESSABLE_ENTITY),
+        Ok(Err(error)) => internal(&error),
+        Err(join_err) => internal(&join_err),
     }
 }
 

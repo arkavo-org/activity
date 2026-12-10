@@ -43,6 +43,7 @@ jobs:
         with:
           key: msrv
       - run: cargo +1.100 check --workspace --all-targets --locked
+      - run: cargo +1.100 check --manifest-path mtc/Cargo.toml --workspace --all-targets --locked
 
   activity-mtc:
     name: activity-mtc
@@ -63,4 +64,5 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy -p activity-mtc --all-targets --features pkcs11 --locked -- -D warnings
       - run: cargo test -p activity-mtc --locked
+      - run: cargo build -p pkcs11-test-token --locked
       - run: cargo test -p activity-mtc --features pkcs11 --locked

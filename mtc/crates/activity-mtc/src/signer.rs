@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::keys::{KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey};
 pub use crate::signer_envelope::{
     CommandKmsUnwrapper, DEFAULT_KMS_COMMAND_TIMEOUT, DEFAULT_PBKDF2_ITERATIONS,
-    EnvelopeSealedSigner, FileKekUnwrapper, KeyUnwrapper, MIN_PBKDF2_ITERATIONS,
-    SEALED_KEY_AAD_PREFIX, SEALED_KEY_VERSION, SealedKeyEnvelope, WrapMetadata,
-    seal_key_with_kms_dek, seal_key_with_passphrase, unwrap_dek_with_kek, wrap_dek_with_kek,
-    write_envelope_file,
+    EnvelopeSealedSigner, FileKekUnwrapper, KeyUnwrapper, MAX_PBKDF2_ITERATIONS,
+    MIN_PBKDF2_ITERATIONS, SEALED_KEY_AAD_PREFIX, SEALED_KEY_VERSION, SealedKeyEnvelope,
+    WrapMetadata, seal_key_with_kms_dek, seal_key_with_passphrase, unwrap_dek_with_kek,
+    wrap_dek_with_kek, write_envelope_file,
 };
 pub use crate::signer_pkcs11::{MockPkcs11Session, Pkcs11Config, Pkcs11Session, Pkcs11Signer};
 
@@ -162,6 +162,18 @@ impl SignerConfig {
             Self::Software { .. } | Self::SoftwareSeed { .. } => SignerBackend::Software,
             Self::Pkcs11(_) => SignerBackend::Pkcs11,
             Self::KmsEnvelope(_) => SignerBackend::KmsEnvelope,
+        }
+    }
+
+    /// Returns `true` when private-key custody relies solely on local filesystem
+    /// files (raw software key/seed, or a `kms-envelope` unwrapped by a local
+    /// `passphrase_file` or `kek_file` rather than an external `kms_command` or HSM).
+    #[must_use]
+    pub const fn requires_production_opt_in(&self) -> bool {
+        match self {
+            Self::Software { .. } | Self::SoftwareSeed { .. } => true,
+            Self::KmsEnvelope(cfg) => cfg.kms_command.is_none(),
+            Self::Pkcs11(_) => false,
         }
     }
 }

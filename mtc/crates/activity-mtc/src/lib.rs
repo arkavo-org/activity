@@ -17,6 +17,7 @@ pub mod signer_pkcs11;
 mod tree;
 
 pub use config::{ConfigError, MirrorFileConfig};
+pub use durable::{check_private_dir_permissions, ensure_path_outside_dir};
 pub use error::MirrorError;
 pub use keys::{KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey, SubtreeV1Verifier};
 pub use mirror::MirrorHandle;

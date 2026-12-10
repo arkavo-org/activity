@@ -39,6 +39,8 @@ const DEK_WRAP_AAD_PREFIX: &[u8] = b"arkavo-mtc-dek-wrap-v1\0";
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
 /// Minimum accepted PBKDF2-HMAC-SHA256 iteration count when unsealing.
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+/// Maximum accepted PBKDF2-HMAC-SHA256 iteration count (caps startup CPU DoS).
+pub const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 32;
@@ -190,8 +192,29 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
         kms_key_id: &str,
         wrapped_dek: &[u8],
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, SignerError> {
+        if !self.program.is_absolute() {
+            return Err(SignerError::Backend(
+                "KMS unwrap helper program path must be absolute",
+            ));
+        }
         let deadline = Instant::now() + self.timeout;
-        let mut child = Command::new(&self.program)
+        let mut cmd = Command::new(&self.program);
+        // Strip dynamic-linker and shell-injection variables while keeping
+        // cloud-SDK credentials/endpoints intact for operator KMS wrappers.
+        for var in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "CDPATH",
+        ] {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd
             .args(&self.args)
             .env("ARKAVO_KMS_KEY_ID", kms_key_id)
             .stdin(Stdio::piped())
@@ -364,6 +387,11 @@ impl EnvelopeSealedSigner {
                 "PBKDF2 iteration count below minimum policy",
             ));
         }
+        if *iterations > MAX_PBKDF2_ITERATIONS {
+            return Err(SignerError::Backend(
+                "PBKDF2 iteration count exceeds maximum policy",
+            ));
+        }
         let salt = STANDARD
             .decode(salt_b64)
             .map_err(|_| SignerError::Backend("invalid envelope salt encoding"))?;
@@ -513,6 +541,11 @@ pub fn seal_key_with_passphrase(
     if iterations < MIN_PBKDF2_ITERATIONS {
         return Err(SignerError::Backend(
             "PBKDF2 iteration count below minimum policy",
+        ));
+    }
+    if iterations > MAX_PBKDF2_ITERATIONS {
+        return Err(SignerError::Backend(
+            "PBKDF2 iteration count exceeds maximum policy",
         ));
     }
     let mut salt = [0u8; SALT_LEN];

@@ -193,6 +193,7 @@ struct Mirror {
     known: Vec<Known>,
     published: Option<Vec<u8>>,
     mirror_size: u64,
+    last_mirror_ts_secs: u64,
     entries: Vec<Vec<u8>>,
     hashes: HashMap<u64, Hash>,
 }
@@ -352,6 +353,7 @@ impl Mirror {
             known: Vec::new(),
             published: None,
             mirror_size: 0,
+            last_mirror_ts_secs: 0,
             entries: Vec::new(),
             hashes: HashMap::new(),
         };
@@ -614,7 +616,8 @@ impl Mirror {
     fn sign_and_publish(&mut self, target: &Known) -> Result<Vec<u8>, MirrorError> {
         let ca_note = Note::from_bytes(&target.note)?;
         let text = CheckpointText::from_bytes(ca_note.text())?;
-        let signature = self.signer.sign_checkpoint(now_millis()?, &text)?;
+        let ts_millis = now_millis()?.max(self.last_mirror_ts_secs.saturating_mul(1000));
+        let signature = self.signer.sign_checkpoint(ts_millis, &text)?;
         let lines = serialize_add_checkpoint_response(std::slice::from_ref(&signature));
         let published = note_with_mirror(&ca_note, &self.signer, signature)?;
         let bytes = published.to_bytes();
@@ -622,6 +625,7 @@ impl Mirror {
         write_durably(&self.dir.join("checkpoint"), &bytes)?;
         self.published = Some(bytes);
         self.mirror_size = text.size();
+        self.last_mirror_ts_secs = ts_millis / 1000;
         self.remember(target.clone());
         self.remove_replaced_partials();
         Ok(lines)
@@ -629,10 +633,27 @@ impl Mirror {
 
     fn install_published(&mut self, bytes: &[u8]) -> Result<(), MirrorError> {
         let note = Note::from_bytes(bytes)?;
-        verify_trusted_checkpoint_signature(&note, &self.ca_list())
-            .map_err(|_| MirrorError::Corrupt("published CA signature"))?;
-        verify_trusted_checkpoint_signature(&note, &self.mirror_list())
+        note.verify(&self.ca_list()).map_err(|err| match err {
+            NoteError::UnverifiedNote => {
+                MirrorError::PersistedCheckpointUntrustedCa { file: "checkpoint" }
+            }
+            _ => MirrorError::Corrupt("published CA signature"),
+        })?;
+        let (mirror_sigs, _) = note
+            .verify(&self.mirror_list())
             .map_err(|_| MirrorError::Corrupt("published mirror signature"))?;
+        let mirror_verifier = self.signer.verifier();
+        let mirror_ts_secs = mirror_sigs
+            .iter()
+            .filter_map(|sig| {
+                mirror_verifier
+                    .extract_timestamp_millis(sig.signature())
+                    .ok()
+                    .flatten()
+            })
+            .map(|ms| ms / 1000)
+            .max()
+            .unwrap_or(0);
         let text = CheckpointText::from_bytes(note.text())?;
         if text.origin() != self.origin {
             return Err(MirrorError::Corrupt("checkpoint origin"));
@@ -651,6 +672,7 @@ impl Mirror {
         }
         let ca_note = note_without_mirror(&note, &self.signer)?;
         self.mirror_size = text.size();
+        self.last_mirror_ts_secs = self.last_mirror_ts_secs.max(mirror_ts_secs);
         self.published = Some(bytes.to_vec());
         self.remember(Known {
             size: text.size(),
@@ -661,7 +683,7 @@ impl Mirror {
     }
 
     fn install_pending(&mut self, bytes: &[u8]) -> Result<(), MirrorError> {
-        let known = self.known_from_ca_note(bytes)?;
+        let known = self.known_from_ca_note(bytes, "pending-checkpoint")?;
         if known.size < self.mirror_size {
             return Err(MirrorError::Corrupt(
                 "pending checkpoint is behind the mirror",
@@ -679,15 +701,16 @@ impl Mirror {
         Ok(())
     }
 
-    fn known_from_ca_note(&self, bytes: &[u8]) -> Result<Known, MirrorError> {
+    fn known_from_ca_note(&self, bytes: &[u8], file: &'static str) -> Result<Known, MirrorError> {
         let note = Note::from_bytes(bytes)?;
         let text = CheckpointText::from_bytes(note.text())?;
         if text.origin() != self.origin {
             return Err(MirrorError::Corrupt("pending origin"));
         }
-        let (verified_ca_sigs, _) = note
-            .verify(&self.ca_list())
-            .map_err(|_| MirrorError::Corrupt("pending CA signature"))?;
+        let (verified_ca_sigs, _) = note.verify(&self.ca_list()).map_err(|err| match err {
+            NoteError::UnverifiedNote => MirrorError::PersistedCheckpointUntrustedCa { file },
+            _ => MirrorError::Corrupt("pending CA signature"),
+        })?;
         let clean_note = Note::new(note.text(), &verified_ca_sigs)?;
         Ok(Known {
             size: text.size(),
@@ -711,7 +734,7 @@ impl Mirror {
             return Some(known.clone());
         }
         let bytes = self.sealer.open(ticket, self.origin.as_bytes()).ok()?;
-        let known = self.known_from_ca_note(&bytes).ok()?;
+        let known = self.known_from_ca_note(&bytes, "ticket").ok()?;
         (known.size == upload_end && known.size >= self.mirror_size).then_some(known)
     }
 
