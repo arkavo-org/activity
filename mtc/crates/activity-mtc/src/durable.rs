@@ -1,0 +1,317 @@
+//! Durable files: write a temp file, sync it, then rename.
+//!
+//! Same crash window as a tiled log: a reader sees either the old bytes or
+//! the new bytes, never a torn tile. The caller syncs the parent directory.
+//!
+//! Secret state (`ticket.key`) is kept strictly outside the public tile
+//! directory and opened/created with `0600` + `O_NOFOLLOW`.
+
+use crate::error::MirrorError;
+use crate::keys::{KeyError, read_private_bytes};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use tlog_tiles::{PathElem, TlogTile};
+use zeroize::Zeroizing;
+
+pub(crate) fn create_dir_durably(dir: &Path) -> io::Result<()> {
+    create_dir_durably_with_mode(dir, None)
+}
+
+fn create_private_dir_durably(dir: &Path) -> io::Result<()> {
+    create_dir_durably_with_mode(dir, Some(0o700))
+}
+
+fn create_dir_durably_with_mode(dir: &Path, mode: Option<u32>) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let Some(parent) = dir.parent() else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    if parent.as_os_str().is_empty() {
+        create_one_dir(dir, mode)?;
+        return Ok(());
+    }
+    create_dir_durably_with_mode(parent, mode)?;
+    let parent_file = File::open(parent)?;
+    create_one_dir(dir, mode)?;
+    parent_file.sync_all()
+}
+
+fn create_one_dir(dir: &Path, mode: Option<u32>) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::DirBuilderExt;
+        return fs::DirBuilder::new().mode(m).create(dir);
+    }
+    let _ = mode;
+    fs::create_dir(dir)
+}
+
+/// Writes `data` to `path` so a crash leaves the previous file or the new one.
+pub(crate) fn write_durably(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    create_dir_durably(dir)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    File::open(dir)?.sync_all()
+}
+
+pub(crate) fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, MirrorError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn encode_bundle(entries: &[Vec<u8>]) -> Result<Vec<u8>, MirrorError> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let len = u16::try_from(entry.len()).map_err(|_| MirrorError::EntryTooLarge)?;
+        out.extend(len.to_be_bytes());
+        out.extend(entry);
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_bundle_prefix(data: &[u8], width: u32) -> Result<Vec<Vec<u8>>, MirrorError> {
+    let mut rest = data;
+    let mut entries = Vec::with_capacity(usize::try_from(width).unwrap_or(0));
+    for _ in 0..width {
+        let (len_bytes, tail) = rest
+            .split_first_chunk::<2>()
+            .ok_or(MirrorError::Corrupt("entry bundle"))?;
+        let len = usize::from(u16::from_be_bytes(*len_bytes));
+        let (entry, tail) = tail
+            .split_at_checked(len)
+            .ok_or(MirrorError::Corrupt("entry bundle"))?;
+        entries.push(entry.to_vec());
+        rest = tail;
+    }
+    Ok(entries)
+}
+
+pub(crate) fn bundle_path(index: u64, width: u32) -> String {
+    TlogTile::new(0, index, width, Some(PathElem::Entries)).path()
+}
+
+fn read_bundle_file(dir: &Path, index: u64, width: u32) -> Result<Vec<u8>, MirrorError> {
+    let partial = dir.join(bundle_path(index, width));
+    match fs::read(&partial) {
+        Ok(data) => Ok(data),
+        Err(error) if error.kind() == ErrorKind::NotFound && width < TlogTile::FULL_WIDTH => Ok(
+            fs::read(dir.join(bundle_path(index, TlogTile::FULL_WIDTH)))?,
+        ),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn load_entries(dir: &Path, count: u64) -> Result<Vec<Vec<u8>>, MirrorError> {
+    let mut entries = Vec::new();
+    while u64_len(entries.len())? < count {
+        let have = u64_len(entries.len())?;
+        let full = u64::from(TlogTile::FULL_WIDTH);
+        let index = have / full;
+        let width = u32::try_from((count - have).min(full))
+            .map_err(|_| MirrorError::Corrupt("entry bundle width"))?;
+        let data = read_bundle_file(dir, index, width)?;
+        entries.extend(decode_bundle_prefix(&data, width)?);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn read_frontier(dir: &Path) -> Result<u64, MirrorError> {
+    match fs::read_to_string(dir.join("next-entry")) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+        Ok(text) => parse_frontier(&text),
+    }
+}
+
+pub(crate) fn write_frontier(dir: &Path, count: u64) -> Result<(), MirrorError> {
+    write_durably(&dir.join("next-entry"), format!("{count}\n").as_bytes())?;
+    Ok(())
+}
+
+fn parse_frontier(text: &str) -> Result<u64, MirrorError> {
+    let text = text.trim_end_matches(['\n', '\r']);
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err(MirrorError::Corrupt("next-entry"));
+    }
+    text.parse().map_err(|_| MirrorError::Corrupt("next-entry"))
+}
+
+/// Ensures `ticket_key_path` is strictly outside `public_dir` (even through
+/// relative `..` segments or symlinks) and refuses startup if a legacy
+/// `ticket.key` still exists inside `public_dir`.
+pub(crate) fn validate_ticket_key_path_outside_dir(
+    public_dir: &Path,
+    ticket_key_path: &Path,
+) -> Result<(), MirrorError> {
+    match fs::symlink_metadata(public_dir.join("ticket.key")) {
+        Ok(_) => return Err(MirrorError::LegacyTicketKeyInPublicDir),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    if ticket_key_path.file_name().is_none() || ticket_key_path.parent().is_none() {
+        return Err(MirrorError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            "ticket key path must include a file name and parent directory",
+        )));
+    }
+    let canon_public = resolve_path_preserving_tail(public_dir)?;
+    let canon_ticket = resolve_path_preserving_tail(ticket_key_path)?;
+    if canon_ticket == canon_public || canon_ticket.starts_with(&canon_public) {
+        return Err(MirrorError::TicketKeyInPublicDir);
+    }
+    // Also check lexical absolute paths in case symlinks change later.
+    let abs_public = normalize_lexical(&std::path::absolute(public_dir)?);
+    let abs_ticket = normalize_lexical(&std::path::absolute(ticket_key_path)?);
+    if abs_ticket == abs_public || abs_ticket.starts_with(&abs_public) {
+        return Err(MirrorError::TicketKeyInPublicDir);
+    }
+    Ok(())
+}
+
+/// Loads or durably creates the 32-byte `ticket.key` at `ticket_key_path`,
+/// strictly outside `public_dir`, enforcing mode `0600` and `O_NOFOLLOW`.
+pub(crate) fn load_or_create_ticket_key_at(
+    public_dir: &Path,
+    ticket_key_path: &Path,
+) -> Result<Zeroizing<[u8; 32]>, MirrorError> {
+    validate_ticket_key_path_outside_dir(public_dir, ticket_key_path)?;
+    match read_private_bytes(ticket_key_path, 32) {
+        Ok(bytes) => parse_ticket_key_bytes(&bytes),
+        Err(KeyError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            create_ticket_key_at(public_dir, ticket_key_path)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn parse_ticket_key_bytes(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, MirrorError> {
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| MirrorError::Corrupt("ticket key"))?;
+    Ok(Zeroizing::new(arr))
+}
+
+fn create_ticket_key_at(
+    public_dir: &Path,
+    path: &Path,
+) -> Result<Zeroizing<[u8; 32]>, MirrorError> {
+    let parent = path.parent().ok_or_else(|| {
+        MirrorError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            "ticket key path has no parent directory",
+        ))
+    })?;
+    if !parent.as_os_str().is_empty() {
+        create_private_dir_durably(parent)?;
+    }
+    // Re-check after creating parent so symlinks cannot redirect into public_dir.
+    validate_ticket_key_path_outside_dir(public_dir, path)?;
+
+    let mut key = Zeroizing::new([0u8; 32]);
+    aws_lc_rs::rand::fill(&mut *key).map_err(|_| MirrorError::Random)?;
+
+    let mut nonce = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut nonce).map_err(|_| MirrorError::Random)?;
+    let tmp_name = format!(
+        ".ticket.key.tmp.{}.{}",
+        std::process::id(),
+        hex::encode(nonce)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut file = create_private_nofollow(&tmp_path)?;
+    if let Err(err) = file.write_all(&*key).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+
+    match fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            File::open(parent)?.sync_all()?;
+            Ok(key)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            let existing = read_private_bytes(path, 32)?;
+            parse_ticket_key_bytes(&existing)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err.into())
+        }
+    }
+}
+
+fn create_private_nofollow(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends the
+/// remaining normalized tail components.
+fn resolve_path_preserving_tail(path: &Path) -> io::Result<PathBuf> {
+    let abs = normalize_lexical(&std::path::absolute(path)?);
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = if existing.exists() {
+        fs::canonicalize(existing)?
+    } else {
+        existing.to_path_buf()
+    };
+    for component in tail.into_iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub(crate) fn u64_len(len: usize) -> Result<u64, MirrorError> {
+    u64::try_from(len).map_err(|_| MirrorError::Corrupt("entry count overflows u64"))
+}

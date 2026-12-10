@@ -1,0 +1,52 @@
+[package]
+name = "activity-mtc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "MTC issuance-log mirror, mirror cosigner and landmark publication for activity"
+
+[features]
+default = []
+pkcs11 = ["dep:cryptoki"]
+
+[dependencies]
+signed_note.workspace = true
+tlog_checkpoint.workspace = true
+tlog_core.workspace = true
+tlog_tiles.workspace = true
+tlog_cosignature.workspace = true
+tlog_witness.workspace = true
+tlog_mirror.workspace = true
+aws-lc-rs.workspace = true
+axum.workspace = true
+axum-server.workspace = true
+base64.workspace = true
+clap.workspace = true
+cryptoki = { workspace = true, optional = true }
+flate2.workspace = true
+hex.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+ml-dsa.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true
