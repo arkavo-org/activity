@@ -26,13 +26,17 @@ tlog_mirror = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4
 
 aws-lc-rs = "1.19"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
-axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+coset = "0.4"
 cryptoki = { version = "0.12", default-features = false }
 cryptoki-sys = { version = "0.5", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
+http = "1"
+http-body-util = { version = "0.1", default-features = false }
+hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"] }
 libc = "0.2"
 ml-dsa = { version = "0.1", features = ["zeroize"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
@@ -43,8 +47,9 @@ sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "signal", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }
-tower = { version = "0.5", features = ["util"] }
+tower = { version = "0.5", default-features = false, features = ["limit", "load-shed", "timeout", "util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1.9"

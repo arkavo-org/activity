@@ -1,3 +1,4 @@
+use crate::identity::IdentityError;
 use crate::keys::KeyError;
 use crate::signer::SignerError;
 use signed_note::NoteError;
@@ -15,6 +16,8 @@ pub enum MirrorError {
     EntryTooLarge,
     #[error("origin is not a valid log origin")]
     Origin,
+    #[error("identity: {0}")]
+    Identity(#[from] IdentityError),
     #[error("system clock is unavailable")]
     Clock,
     #[error("randomness failed")]

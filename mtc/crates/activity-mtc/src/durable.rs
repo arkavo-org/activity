@@ -240,19 +240,26 @@ pub(crate) fn load_or_create_ticket_key_at(
     public_dir: &Path,
     ticket_key_path: &Path,
 ) -> Result<Zeroizing<[u8; 32]>, MirrorError> {
-    validate_ticket_key_path_outside_dir(public_dir, ticket_key_path)?;
-    if let Some(parent) = ticket_key_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        check_private_dir_permissions(parent)?;
-    }
-    match read_private_bytes(ticket_key_path, 32) {
+    let abs_ticket_key = absolutize_path(ticket_key_path)?;
+    validate_ticket_key_path_outside_dir(public_dir, &abs_ticket_key)?;
+    let parent = abs_ticket_key.parent().ok_or_else(|| {
+        MirrorError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            "ticket key path has no parent directory",
+        ))
+    })?;
+    check_private_dir_permissions(parent)?;
+    match read_private_bytes(&abs_ticket_key, 32) {
         Ok(bytes) => parse_ticket_key_bytes(&bytes),
         Err(KeyError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            create_ticket_key_at(public_dir, ticket_key_path)
+            create_ticket_key_at(public_dir, &abs_ticket_key)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn absolutize_path(path: &Path) -> io::Result<PathBuf> {
+    Ok(normalize_lexical(&std::path::absolute(path)?))
 }
 
 fn parse_ticket_key_bytes(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, MirrorError> {
