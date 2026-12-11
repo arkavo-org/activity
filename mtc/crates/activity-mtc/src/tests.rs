@@ -1836,6 +1836,44 @@ bogus = 123
 "#;
     assert!(MirrorFileConfig::from_toml_str(bad_nested).is_err());
 
+    // Native aws-kms TOML table parses cleanly and rejects unknown nested fields.
+    let aws_kms_valid = format!(
+        r#"
+dir = "/var/lib/activity-mtcd/public"
+private_state_dir = "/var/lib/activity-mtcd/private"
+ca_trust_anchor_id = "54321.1001"
+mirror_trust_anchor_id = "54321.1002"
+mirror_signer_backend = "aws-kms"
+ca_public_keys = ["/etc/mtcd/ca.spki.pem"]
+
+[mirror_signer_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/mirror-cosigner"
+pinned_spki_sha256 = "{}"
+endpoint_url = "https://vpce-0123456789abcdef0.kms.us-east-1.vpce.amazonaws.com"
+timeout_secs = 10
+"#,
+        "a".repeat(64)
+    );
+    let aws_cfg = MirrorFileConfig::from_toml_str(&aws_kms_valid).unwrap();
+    assert_eq!(aws_cfg.mirror_signer_backend, Some(SignerBackend::AwsKms));
+    let kms = aws_cfg.mirror_signer_aws_kms.as_ref().unwrap();
+    assert_eq!(kms.region, "us-east-1");
+    assert_eq!(kms.timeout_secs, Some(10));
+    assert!(!kms.allow_static_env_credentials);
+
+    let aws_kms_bad = format!(
+        r#"
+[mirror_signer_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/mirror"
+pinned_spki_sha256 = "{}"
+unknown_kms_field = true
+"#,
+        "a".repeat(64)
+    );
+    assert!(MirrorFileConfig::from_toml_str(&aws_kms_bad).is_err());
+
     // Oversized TOML config and public SPKI PEM files are rejected via bounded reads.
     let dir = tempfile::tempdir().unwrap();
     let big_toml = dir.path().join("huge.toml");

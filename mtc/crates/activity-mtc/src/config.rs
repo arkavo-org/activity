@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::signer::{KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
+use crate::signer::{AwsKmsConfig, KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
 
 /// Maximum TOML configuration file size accepted on startup.
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
@@ -70,7 +70,7 @@ pub struct MirrorFileConfig {
     pub origin: Option<String>,
 
     // --- Mirror Cosigner Backend (#13) ---
-    /// Mirror cosigner backend (`software` | `pkcs11` | `kms-envelope`).
+    /// Mirror cosigner backend (`software` | `pkcs11` | `kms-envelope` | `aws-kms`).
     #[serde(default)]
     pub mirror_signer_backend: Option<SignerBackend>,
     /// Software mirror cosigner PKCS#8 PEM path (`PRIVATE KEY`, mode `0600`, ML-DSA-44).
@@ -85,6 +85,9 @@ pub struct MirrorFileConfig {
     /// Envelope-sealed key configuration (when `mirror_signer_backend = "kms-envelope"`).
     #[serde(default)]
     pub mirror_signer_envelope: Option<KmsEnvelopeConfig>,
+    /// Native AWS KMS ML-DSA-44 configuration (when `mirror_signer_backend = "aws-kms"`).
+    #[serde(default)]
+    pub mirror_signer_aws_kms: Option<AwsKmsConfig>,
     /// Explicit dev/test mode opt-in (loopback only; allows local signers and documentation PEN).
     #[serde(default)]
     pub dev_mode: Option<bool>,

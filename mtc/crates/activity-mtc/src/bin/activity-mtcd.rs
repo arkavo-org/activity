@@ -13,12 +13,13 @@
 //!   Prometheus `/metrics`, plus graceful `SIGTERM`/`SIGINT` connection drain.
 
 use activity_mtc::{
-    ConfigError, DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER, DEFAULT_MIRROR_TRUST_ANCHOR_ID,
-    IdentityError, KeyError, KmsEnvelopeConfig, MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS,
-    MAX_SUBMIT_CONNECTIONS, MirrorError, MirrorFileConfig, MirrorHandle, MirrorIdentity,
-    MlDsaLevel, MlDsaPublicKey, Pkcs11Config, SignerBackend, SignerConfig, SignerError, SignerRole,
-    TlsError, check_private_dir_permissions, ensure_path_outside_dir, load_cert_chain_spkis,
-    load_server_tls, open_signer, require_distinct_spkis, serve_http_until, serve_tls_until,
+    AwsKmsConfig, ConfigError, DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER,
+    DEFAULT_MIRROR_TRUST_ANCHOR_ID, IdentityError, KeyError, KmsEnvelopeConfig,
+    MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS, MAX_SUBMIT_CONNECTIONS, MirrorError,
+    MirrorFileConfig, MirrorHandle, MirrorIdentity, MlDsaLevel, MlDsaPublicKey, Pkcs11Config,
+    SignerBackend, SignerConfig, SignerError, SignerRole, TlsError, check_hardened_file,
+    check_private_dir_permissions, ensure_path_outside_dir, load_cert_chain_spkis, load_server_tls,
+    open_signer, require_distinct_spkis, serve_http_until, serve_tls_until,
 };
 use clap::Parser;
 use rustls::ServerConfig;
@@ -100,7 +101,7 @@ struct Args {
     #[arg(long)]
     origin: Option<String>,
 
-    /// Mirror cosigner backend (`software` | `pkcs11` | `kms-envelope`).
+    /// Mirror cosigner backend (`software` | `pkcs11` | `kms-envelope` | `aws-kms`).
     #[arg(long)]
     mirror_signer_backend: Option<String>,
 
@@ -167,6 +168,34 @@ struct Args {
     /// Optional expected ML-DSA-44 SPKI PEM for PKCS#11 startup verification.
     #[arg(long)]
     mirror_pkcs11_spki_pem: Option<PathBuf>,
+
+    /// AWS region when `--mirror-signer-backend aws-kms` (e.g. `us-east-1`).
+    #[arg(long)]
+    mirror_aws_kms_region: Option<String>,
+
+    /// AWS KMS Key ARN or key ID for the ML-DSA-44 mirror cosigner.
+    #[arg(long)]
+    mirror_aws_kms_key_id: Option<String>,
+
+    /// Mandatory 64-char lowercase hex SHA-256 of the ceremony-pinned ML-DSA-44 SPKI DER.
+    #[arg(long)]
+    mirror_aws_kms_pinned_spki_sha256: Option<String>,
+
+    /// Optional explicit HTTPS AWS KMS endpoint URL (e.g. PrivateLink VPC Endpoint).
+    #[arg(long)]
+    mirror_aws_kms_endpoint_url: Option<String>,
+
+    /// Optional hardened PEM CA bundle overriding embedded Amazon Trust Services roots.
+    #[arg(long)]
+    mirror_aws_kms_ca_bundle: Option<PathBuf>,
+
+    /// Optional AWS KMS request timeout in seconds (default `15`).
+    #[arg(long)]
+    mirror_aws_kms_timeout_secs: Option<u64>,
+
+    /// Allow static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars (`--dev-mode` only).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    mirror_aws_kms_allow_static_env_credentials: Option<bool>,
 
     /// Active/retiring CA verifying key SPKI PEM file (`PUBLIC KEY`, ML-DSA-44; repeatable).
     #[arg(long = "ca-public")]
@@ -308,6 +337,7 @@ fn run(args: Args) -> Result<(), StartupError> {
         None => MirrorFileConfig::default(),
     };
     let resolved = resolve_config(&args, &file_cfg)?;
+    validate_config_file_hardening(args.config.as_deref(), &resolved)?;
     let opened = open_runtime(&resolved)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -508,7 +538,15 @@ fn resolve_config(
     let signer = resolve_signer_config(args, file_cfg)?;
     if signer.requires_production_opt_in() && !dev_mode && !allow_software_signer_in_production {
         return Err(StartupError::Validation(
-            "local-disk signer (software or passphrase/KEK-file kms-envelope) is refused outside explicit --dev-mode unless --allow-software-signer-in-production is set; use pkcs11 or kms-envelope with kms_command in production",
+            "local-disk signer (software or passphrase/KEK-file kms-envelope) is refused outside explicit --dev-mode unless --allow-software-signer-in-production is set; use aws-kms, pkcs11, or kms-envelope with kms_command in production",
+        ));
+    }
+    if let SignerConfig::AwsKms(kms) = &signer
+        && kms.allow_static_env_credentials
+        && !dev_mode
+    {
+        return Err(StartupError::Validation(
+            "aws-kms allow_static_env_credentials is only permitted in --dev-mode; use EKS Pod Identity in production",
         ));
     }
 
@@ -611,20 +649,60 @@ fn has_pkcs11_flags(args: &Args, file_cfg: &MirrorFileConfig) -> bool {
         || file_cfg.mirror_signer_pkcs11.is_some()
 }
 
+fn has_aws_kms_flags(args: &Args, file_cfg: &MirrorFileConfig) -> bool {
+    args.mirror_aws_kms_region.is_some()
+        || args.mirror_aws_kms_key_id.is_some()
+        || args.mirror_aws_kms_pinned_spki_sha256.is_some()
+        || args.mirror_aws_kms_endpoint_url.is_some()
+        || args.mirror_aws_kms_ca_bundle.is_some()
+        || args.mirror_aws_kms_timeout_secs.is_some()
+        || args.mirror_aws_kms_allow_static_env_credentials.is_some()
+        || file_cfg.mirror_signer_aws_kms.is_some()
+}
+
+fn validate_config_file_hardening(
+    config_path: Option<&Path>,
+    resolved: &ResolvedConfig,
+) -> Result<(), StartupError> {
+    if resolved.dev_mode {
+        return Ok(());
+    }
+    let Some(cfg_path) = config_path else {
+        return Ok(());
+    };
+    if let SignerConfig::AwsKms(kms) = &resolved.signer
+        && (kms.endpoint_url.is_some() || kms.ca_bundle.is_some())
+        && let Err(err) = check_hardened_file(cfg_path, false)
+    {
+        tracing::error!(
+            path = %cfg_path.display(),
+            error = %err.message(),
+            "config_file.hardening_rejected"
+        );
+        return Err(StartupError::Validation(
+            "config file overriding aws-kms endpoint_url or ca_bundle must be hardened (non-symlink, non-writable, root/admin-owned)",
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_signer_config(
     args: &Args,
     file_cfg: &MirrorFileConfig,
 ) -> Result<SignerConfig, StartupError> {
     let backend = match &args.mirror_signer_backend {
         Some(raw) => SignerBackend::parse(raw).ok_or(StartupError::Validation(
-            "--mirror-signer-backend must be one of: software, pkcs11, kms-envelope",
+            "--mirror-signer-backend must be one of: software, pkcs11, kms-envelope, aws-kms",
         ))?,
         None => file_cfg.mirror_signer_backend.unwrap_or_default(),
     };
 
     match backend {
         SignerBackend::Software => {
-            if has_envelope_flags(args, file_cfg) || has_pkcs11_flags(args, file_cfg) {
+            if has_envelope_flags(args, file_cfg)
+                || has_pkcs11_flags(args, file_cfg)
+                || has_aws_kms_flags(args, file_cfg)
+            {
                 return Err(StartupError::Validation(
                     "conflicting signer options for non-selected backend with software signer",
                 ));
@@ -652,7 +730,10 @@ fn resolve_signer_config(
             }
         }
         SignerBackend::KmsEnvelope => {
-            if has_software_flags(args, file_cfg) || has_pkcs11_flags(args, file_cfg) {
+            if has_software_flags(args, file_cfg)
+                || has_pkcs11_flags(args, file_cfg)
+                || has_aws_kms_flags(args, file_cfg)
+            {
                 return Err(StartupError::Validation(
                     "conflicting signer options for non-selected backend with kms-envelope signer",
                 ));
@@ -695,7 +776,10 @@ fn resolve_signer_config(
             }))
         }
         SignerBackend::Pkcs11 => {
-            if has_software_flags(args, file_cfg) || has_envelope_flags(args, file_cfg) {
+            if has_software_flags(args, file_cfg)
+                || has_envelope_flags(args, file_cfg)
+                || has_aws_kms_flags(args, file_cfg)
+            {
                 return Err(StartupError::Validation(
                     "conflicting signer options for non-selected backend with pkcs11 signer",
                 ));
@@ -749,6 +833,66 @@ fn resolve_signer_config(
                 spki_pem,
             }))
         }
+        SignerBackend::AwsKms => {
+            if has_software_flags(args, file_cfg)
+                || has_envelope_flags(args, file_cfg)
+                || has_pkcs11_flags(args, file_cfg)
+            {
+                return Err(StartupError::Validation(
+                    "conflicting signer options for non-selected backend with aws-kms signer",
+                ));
+            }
+            let base = file_cfg.mirror_signer_aws_kms.as_ref();
+            let region = args
+                .mirror_aws_kms_region
+                .clone()
+                .or_else(|| base.map(|c| c.region.clone()))
+                .ok_or(StartupError::Validation(
+                    "aws-kms backend requires --mirror-aws-kms-region (or TOML `mirror_signer_aws_kms.region`)",
+                ))?;
+            let key_id = args
+                .mirror_aws_kms_key_id
+                .clone()
+                .or_else(|| base.map(|c| c.key_id.clone()))
+                .ok_or(StartupError::Validation(
+                    "aws-kms backend requires --mirror-aws-kms-key-id (or TOML `mirror_signer_aws_kms.key_id`)",
+                ))?;
+            let pinned_spki_sha256 = args
+                .mirror_aws_kms_pinned_spki_sha256
+                .clone()
+                .or_else(|| base.map(|c| c.pinned_spki_sha256.clone()))
+                .ok_or(StartupError::Validation(
+                    "aws-kms backend requires --mirror-aws-kms-pinned-spki-sha256 (or TOML `mirror_signer_aws_kms.pinned_spki_sha256`)",
+                ))?;
+            let endpoint_url = args
+                .mirror_aws_kms_endpoint_url
+                .clone()
+                .or_else(|| base.and_then(|c| c.endpoint_url.clone()));
+            let ca_bundle = args
+                .mirror_aws_kms_ca_bundle
+                .clone()
+                .or_else(|| base.and_then(|c| c.ca_bundle.clone()));
+            let timeout_secs = args
+                .mirror_aws_kms_timeout_secs
+                .or_else(|| base.and_then(|c| c.timeout_secs));
+            if timeout_secs == Some(0) {
+                return Err(StartupError::Validation(
+                    "aws-kms timeout_secs must be at least 1",
+                ));
+            }
+            let allow_static_env_credentials = args
+                .mirror_aws_kms_allow_static_env_credentials
+                .unwrap_or_else(|| base.is_some_and(|c| c.allow_static_env_credentials));
+            Ok(SignerConfig::AwsKms(AwsKmsConfig {
+                region,
+                key_id,
+                pinned_spki_sha256,
+                endpoint_url,
+                ca_bundle,
+                timeout_secs,
+                allow_static_env_credentials,
+            }))
+        }
     }
 }
 
@@ -776,6 +920,11 @@ fn ensure_all_private_files_outside_public_dir(
         SignerConfig::Pkcs11(cfg) => {
             if let Some(pin) = &cfg.pin_file {
                 ensure_path_outside_dir(dir, pin)?;
+            }
+        }
+        SignerConfig::AwsKms(cfg) => {
+            if let Some(ca_bundle) = &cfg.ca_bundle {
+                ensure_path_outside_dir(dir, ca_bundle)?;
             }
         }
     }
@@ -2472,5 +2621,225 @@ kms_base64_output = true
             open_runtime(&resolved_reused_root),
             Err(StartupError::Signer(SignerError::SharedSpki { .. }))
         ));
+    }
+
+    #[test]
+    fn resolves_and_hardens_aws_kms_mirror_signer() {
+        let pin = "a".repeat(64);
+        // 1. Accepted in production without --allow-software-signer-in-production.
+        let prod_args = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            "/tmp/mtcd-public",
+            "--ticket-key",
+            "/tmp/mtcd-private/ticket.key",
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-signer-backend",
+            "aws-kms",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--mirror-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/mirror",
+            "--mirror-aws-kms-pinned-spki-sha256",
+            &pin,
+            "--ca-public",
+            "/tmp/mtcd-public/ca.spki.pem",
+        ])
+        .unwrap();
+        let resolved = resolve_config(&prod_args, &MirrorFileConfig::default()).unwrap();
+        assert_eq!(resolved.signer.backend(), SignerBackend::AwsKms);
+        assert!(!resolved.signer.requires_production_opt_in());
+
+        // 2. Static env credentials refused outside --dev-mode, permitted in --dev-mode.
+        let prod_static = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            "/tmp/mtcd-public",
+            "--ticket-key",
+            "/tmp/mtcd-private/ticket.key",
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-signer-backend",
+            "aws-kms",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--mirror-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/mirror",
+            "--mirror-aws-kms-pinned-spki-sha256",
+            &pin,
+            "--mirror-aws-kms-allow-static-env-credentials",
+            "--ca-public",
+            "/tmp/mtcd-public/ca.spki.pem",
+        ])
+        .unwrap();
+        let err = resolve_config(&prod_static, &MirrorFileConfig::default()).unwrap_err();
+        assert!(err.to_string().contains("allow_static_env_credentials"));
+
+        let dev_static = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            "/tmp/mtcd-public",
+            "--ticket-key",
+            "/tmp/mtcd-private/ticket.key",
+            "--mirror-signer-backend",
+            "aws-kms",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--mirror-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/mirror",
+            "--mirror-aws-kms-pinned-spki-sha256",
+            &pin,
+            "--mirror-aws-kms-allow-static-env-credentials",
+            "--ca-public",
+            "/tmp/mtcd-public/ca.spki.pem",
+            "--dev-mode",
+        ])
+        .unwrap();
+        resolve_config(&dev_static, &MirrorFileConfig::default()).unwrap();
+
+        // 3. Conflicting backend flags refused in both directions.
+        let mixed_kms_sw = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            "/tmp/mtcd-public",
+            "--ticket-key",
+            "/tmp/mtcd-private/ticket.key",
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-signer-backend",
+            "aws-kms",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--mirror-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/mirror",
+            "--mirror-aws-kms-pinned-spki-sha256",
+            &pin,
+            "--mirror-key",
+            "/tmp/mtcd-private/mirror.pem",
+            "--ca-public",
+            "/tmp/mtcd-public/ca.spki.pem",
+        ])
+        .unwrap();
+        assert!(resolve_config(&mixed_kms_sw, &MirrorFileConfig::default()).is_err());
+
+        let mixed_sw_kms = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            "/tmp/mtcd-public",
+            "--ticket-key",
+            "/tmp/mtcd-private/ticket.key",
+            "--mirror-key",
+            "/tmp/mtcd-private/mirror.pem",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--ca-public",
+            "/tmp/mtcd-public/ca.spki.pem",
+            "--dev-mode",
+        ])
+        .unwrap();
+        assert!(resolve_config(&mixed_sw_kms, &MirrorFileConfig::default()).is_err());
+
+        // 4. Zero timeout rejected.
+        let zero_timeout = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            "/tmp/mtcd-public",
+            "--ticket-key",
+            "/tmp/mtcd-private/ticket.key",
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-signer-backend",
+            "aws-kms",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--mirror-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/mirror",
+            "--mirror-aws-kms-pinned-spki-sha256",
+            &pin,
+            "--mirror-aws-kms-timeout-secs",
+            "0",
+            "--ca-public",
+            "/tmp/mtcd-public/ca.spki.pem",
+        ])
+        .unwrap();
+        assert!(resolve_config(&zero_timeout, &MirrorFileConfig::default()).is_err());
+
+        // 5. Custom ca_bundle inside public --dir refused, and unhardened --config overriding
+        //    endpoint_url is refused outside --dev-mode.
+        let tmp = tempfile::tempdir().unwrap();
+        let pub_dir = tmp.path().join("public");
+        let priv_dir = tmp.path().join("private");
+        fs::create_dir_all(&pub_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        let cfg_file = tmp.path().join("mirror.toml");
+        fs::write(&cfg_file, b"# test config\n").unwrap();
+        let bad_ca_bundle = pub_dir.join("ca.pem");
+        fs::write(&bad_ca_bundle, b"pem").unwrap();
+
+        let in_pub_args = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            pub_dir.to_str().unwrap(),
+            "--ticket-key",
+            priv_dir.join("ticket.key").to_str().unwrap(),
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-signer-backend",
+            "aws-kms",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--mirror-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/mirror",
+            "--mirror-aws-kms-pinned-spki-sha256",
+            &pin,
+            "--mirror-aws-kms-ca-bundle",
+            bad_ca_bundle.to_str().unwrap(),
+            "--ca-public",
+            pub_dir.join("ca.spki.pem").to_str().unwrap(),
+        ])
+        .unwrap();
+        let in_pub_resolved = resolve_config(&in_pub_args, &MirrorFileConfig::default()).unwrap();
+        assert!(ensure_all_private_files_outside_public_dir(&in_pub_resolved).is_err());
+
+        let endpoint_args = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            pub_dir.to_str().unwrap(),
+            "--ticket-key",
+            priv_dir.join("ticket.key").to_str().unwrap(),
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-signer-backend",
+            "aws-kms",
+            "--mirror-aws-kms-region",
+            "us-east-1",
+            "--mirror-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/mirror",
+            "--mirror-aws-kms-pinned-spki-sha256",
+            &pin,
+            "--mirror-aws-kms-endpoint-url",
+            "https://vpce-0123456789abcdef0.kms.us-east-1.vpce.amazonaws.com",
+            "--ca-public",
+            pub_dir.join("ca.spki.pem").to_str().unwrap(),
+        ])
+        .unwrap();
+        let endpoint_resolved =
+            resolve_config(&endpoint_args, &MirrorFileConfig::default()).unwrap();
+        assert!(validate_config_file_hardening(Some(&cfg_file), &endpoint_resolved).is_err());
+        // No endpoint_url or ca_bundle override: standard config file passes.
+        assert!(validate_config_file_hardening(Some(&cfg_file), &resolved).is_ok());
     }
 }

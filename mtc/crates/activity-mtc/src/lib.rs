@@ -3,12 +3,13 @@
 //!
 //! Checkpoint signatures are `subtree/v1` (ML-DSA-44, pure, empty context),
 //! signed through a role-bound non-exporting [`Signer`] (`aws-lc-rs`, PKCS#11,
-//! or KMS-envelope). This crate does not enable azul's `sha384` feature and
+//! KMS-envelope, or native AWS KMS ML-DSA). This crate does not enable azul's `sha384` feature and
 //! does not depend on `activity-core` or `activity-log`.
 
 pub mod config;
 mod durable;
 mod error;
+pub mod fs_guard;
 pub mod http;
 pub mod identity;
 pub mod keys;
@@ -17,6 +18,7 @@ pub mod metrics;
 mod mirror;
 pub mod pqtls;
 pub mod signer;
+pub mod signer_aws_kms;
 pub mod signer_envelope;
 pub mod signer_pkcs11;
 mod tree;
@@ -24,6 +26,9 @@ mod tree;
 pub use config::{ConfigError, MirrorFileConfig};
 pub use durable::{check_private_dir_permissions, ensure_path_outside_dir};
 pub use error::MirrorError;
+pub use fs_guard::{
+    FileGuardError, FileGuardPolicy, check_hardened_file, check_hardened_file_with_policy,
+};
 pub use http::{
     MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS, MAX_SUBMIT_CONNECTIONS, admin_router,
     public_router, serve_http_until, serve_tls_until, submission_router,
@@ -46,9 +51,9 @@ pub use pqtls::{
     load_cert_chain_spkis, load_root_store, load_server_tls, pq_provider,
 };
 pub use signer::{
-    KmsEnvelopeConfig, MockPkcs11Session, Pkcs11Config, Pkcs11Session, Pkcs11Signer, Signer,
-    SignerBackend, SignerConfig, SignerError, SignerRole, SoftwareSigner, open_signer,
-    require_distinct_spkis,
+    AwsKmsConfig, AwsKmsSigner, KmsEnvelopeConfig, MockPkcs11Session, Pkcs11Config, Pkcs11Session,
+    Pkcs11Signer, Signer, SignerBackend, SignerConfig, SignerError, SignerRole, SoftwareSigner,
+    kms_key_spec_for_level, open_signer, require_distinct_spkis,
 };
 
 /// `c2sp.org/mtc-tlog@v0.2.0` landmarks document served before any landmark is published.

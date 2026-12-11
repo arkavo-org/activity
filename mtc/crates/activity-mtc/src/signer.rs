@@ -1,8 +1,9 @@
 //! Role-bound, non-exporting ML-DSA mirror cosigner trait and backend selector.
 //!
 //! Matches `arkavo-ca`'s `Signer` abstraction so `activity-mtcd` can operate
-//! over `software` (`aws-lc-rs`), `pkcs11` (hardware/cloud HSM), and
-//! `kms-envelope` (AES-256-GCM sealed PKCS#8 unwrapped into zeroized memory).
+//! over `software` (`aws-lc-rs`), `pkcs11` (hardware/cloud HSM),
+//! `kms-envelope` (AES-256-GCM sealed PKCS#8 unwrapped into zeroized memory),
+//! and `aws-kms` (native AWS KMS FIPS 140-3 Level 3 ML-DSA-44 signing).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey};
+pub use crate::signer_aws_kms::{AwsKmsConfig, AwsKmsSigner, kms_key_spec_for_level};
 pub use crate::signer_envelope::{
     CommandKmsUnwrapper, DEFAULT_KMS_COMMAND_TIMEOUT, DEFAULT_PBKDF2_ITERATIONS,
     EnvelopeSealedSigner, FileKekUnwrapper, KeyUnwrapper, MAX_PBKDF2_ITERATIONS,
@@ -57,7 +59,7 @@ pub enum SignerError {
     Backend(&'static str),
 }
 
-/// Signer backend selection (`software` | `pkcs11` | `kms-envelope`).
+/// Signer backend selection (`software` | `pkcs11` | `kms-envelope` | `aws-kms`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SignerBackend {
@@ -68,16 +70,19 @@ pub enum SignerBackend {
     Pkcs11,
     /// Envelope-sealed PKCS#8 key unwrapped into zeroized memory ([`EnvelopeSealedSigner`]).
     KmsEnvelope,
+    /// Native AWS KMS ML-DSA-44 hardware-backed signer ([`AwsKmsSigner`]).
+    AwsKms,
 }
 
 impl SignerBackend {
-    /// Parses a CLI/config signer backend name (`software`, `pkcs11`, `kms-envelope`).
+    /// Parses a CLI/config signer backend name (`software`, `pkcs11`, `kms-envelope`, `aws-kms`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "software" => Some(Self::Software),
             "pkcs11" => Some(Self::Pkcs11),
             "kms-envelope" => Some(Self::KmsEnvelope),
+            "aws-kms" => Some(Self::AwsKms),
             _ => None,
         }
     }
@@ -89,6 +94,7 @@ impl SignerBackend {
             Self::Software => "software",
             Self::Pkcs11 => "pkcs11",
             Self::KmsEnvelope => "kms-envelope",
+            Self::AwsKms => "aws-kms",
         }
     }
 }
@@ -152,6 +158,8 @@ pub enum SignerConfig {
     Pkcs11(Pkcs11Config),
     /// Envelope-sealed key unwrapped into zeroized memory on startup.
     KmsEnvelope(KmsEnvelopeConfig),
+    /// Native AWS KMS ML-DSA-44 signer (`EXTERNAL_MU` + SPKI pin).
+    AwsKms(AwsKmsConfig),
 }
 
 impl SignerConfig {
@@ -162,18 +170,20 @@ impl SignerConfig {
             Self::Software { .. } | Self::SoftwareSeed { .. } => SignerBackend::Software,
             Self::Pkcs11(_) => SignerBackend::Pkcs11,
             Self::KmsEnvelope(_) => SignerBackend::KmsEnvelope,
+            Self::AwsKms(_) => SignerBackend::AwsKms,
         }
     }
 
     /// Returns `true` when private-key custody relies solely on local filesystem
     /// files (raw software key/seed, or a `kms-envelope` unwrapped by a local
-    /// `passphrase_file` or `kek_file` rather than an external `kms_command` or HSM).
+    /// `passphrase_file` or `kek_file` rather than an external `kms_command`, HSM,
+    /// or native AWS KMS).
     #[must_use]
     pub const fn requires_production_opt_in(&self) -> bool {
         match self {
             Self::Software { .. } | Self::SoftwareSeed { .. } => true,
             Self::KmsEnvelope(cfg) => cfg.kms_command.is_none(),
-            Self::Pkcs11(_) => false,
+            Self::Pkcs11(_) | Self::AwsKms(_) => false,
         }
     }
 }
@@ -308,6 +318,9 @@ pub fn open_signer(
         }
         SignerConfig::Pkcs11(cfg) => {
             Ok(Arc::new(Pkcs11Signer::open(role, cfg)?) as Arc<dyn Signer>)
+        }
+        SignerConfig::AwsKms(cfg) => {
+            Ok(Arc::new(AwsKmsSigner::open(role, cfg)?) as Arc<dyn Signer>)
         }
         SignerConfig::KmsEnvelope(cfg) => {
             let modes = usize::from(cfg.passphrase_file.is_some())
