@@ -12,6 +12,7 @@ default = []
 pkcs11 = ["dep:cryptoki"]
 
 [dependencies]
+arkavo-aws.workspace = true
 signed_note.workspace = true
 tlog_checkpoint.workspace = true
 tlog_core.workspace = true

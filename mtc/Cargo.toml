@@ -16,6 +16,7 @@ publish = false
 repository = "https://github.com/arkavo-org/activity"
 
 [workspace.dependencies]
+arkavo-aws = { git = "https://github.com/arkavo-org/certificate-authority", rev = "0a235e109d46734f58a820c3e890b9eb32798d1f", version = "0.1.1" }
 signed_note = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
 tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
 tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }

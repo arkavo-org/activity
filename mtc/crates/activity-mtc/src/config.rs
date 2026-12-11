@@ -3,14 +3,13 @@
 //! All tables enforce `#[serde(deny_unknown_fields)]` so typos or obsolete keys
 //! fail closed at startup. CLI flags override individual fields from the file.
 
-use std::fs::File;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::signer::{KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
+use crate::signer::{AwsKmsConfig, KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
 
 /// Maximum TOML configuration file size accepted on startup.
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
@@ -70,7 +69,7 @@ pub struct MirrorFileConfig {
     pub origin: Option<String>,
 
     // --- Mirror Cosigner Backend (#13) ---
-    /// Mirror cosigner backend (`software` | `pkcs11` | `kms-envelope`).
+    /// Mirror cosigner backend (`software` | `pkcs11` | `kms-envelope` | `aws-kms`).
     #[serde(default)]
     pub mirror_signer_backend: Option<SignerBackend>,
     /// Software mirror cosigner PKCS#8 PEM path (`PRIVATE KEY`, mode `0600`, ML-DSA-44).
@@ -85,6 +84,9 @@ pub struct MirrorFileConfig {
     /// Envelope-sealed key configuration (when `mirror_signer_backend = "kms-envelope"`).
     #[serde(default)]
     pub mirror_signer_envelope: Option<KmsEnvelopeConfig>,
+    /// Native AWS KMS ML-DSA-44 configuration (when `mirror_signer_backend = "aws-kms"`).
+    #[serde(default)]
+    pub mirror_signer_aws_kms: Option<AwsKmsConfig>,
     /// Explicit dev/test mode opt-in (loopback only; allows local signers and documentation PEN).
     #[serde(default)]
     pub dev_mode: Option<bool>,
@@ -145,11 +147,39 @@ impl MirrorFileConfig {
     /// Fails if the file cannot be read, exceeds [`MAX_CONFIG_FILE_BYTES`], or
     /// fails strict TOML deserialization.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let (cfg, _) = Self::load_with_metadata(path, false)?;
+        Ok(cfg)
+    }
+
+    /// Reads and parses a TOML configuration file from a single opened file handle,
+    /// returning both the parsed config and its `fstat` metadata so callers can
+    /// validate permissions on the exact descriptor that was parsed (avoiding
+    /// check-then-use TOCTOU races).
+    ///
+    /// When `nofollow` is `true`, opens with `O_NOFOLLOW` on Unix.
+    ///
+    /// # Errors
+    /// Fails if the file cannot be opened/read, exceeds [`MAX_CONFIG_FILE_BYTES`],
+    /// or fails strict TOML deserialization.
+    pub fn load_with_metadata(
+        path: &Path,
+        nofollow: bool,
+    ) -> Result<(Self, std::fs::Metadata), ConfigError> {
         let io = |source| ConfigError::Io {
             path: path.display().to_string(),
             source,
         };
-        let file = File::open(path).map_err(io)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        if nofollow {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(not(unix))]
+        let _ = nofollow;
+        let file = opts.open(path).map_err(io)?;
+        let meta = file.metadata().map_err(io)?;
         let mut bytes = Vec::new();
         file.take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)
@@ -161,6 +191,6 @@ impl MirrorFileConfig {
             path: path.display().to_string(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"),
         })?;
-        Self::from_toml_str(&text)
+        Ok((Self::from_toml_str(&text)?, meta))
     }
 }

@@ -6,6 +6,7 @@ version = 4
 name = "activity-mtc"
 version = "0.2.1"
 dependencies = [
+ "arkavo-aws",
  "aws-lc-rs",
  "axum",
  "base64",
@@ -142,6 +143,21 @@ dependencies = [
  "anstyle",
  "once_cell_polyfill",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "arkavo-aws"
+version = "0.1.1"
+source = "git+https://github.com/arkavo-org/certificate-authority?rev=0a235e109d46734f58a820c3e890b9eb32798d1f#0a235e109d46734f58a820c3e890b9eb32798d1f"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]

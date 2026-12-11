@@ -52,4 +52,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     # SHA-384 fork of cloudflare/azul (tlog_core, tlog_tiles, tlog_checkpoint, signed_note)
     "https://github.com/arkavo-org/azul",
+    # Native minimal AWS SigV4 + KMS ML-DSA client crate (arkavo-aws, pinned by commit rev)
+    "https://github.com/arkavo-org/certificate-authority",
 ]
