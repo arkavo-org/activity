@@ -67,24 +67,13 @@ impl FileGuardError {
 
 /// Policy controlling strictness of ownership checks in [`check_hardened_file_with_policy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileGuardPolicy {
+pub(crate) struct FileGuardPolicy {
     /// Require at least one execute bit (`mode & 0o111 != 0`).
     pub require_executable: bool,
     /// Allow files and parent directories owned by the current unprivileged user
     /// as long as the file itself has `mode & 0o222 == 0` (non-writable) and the
     /// parent is not group/world-writable. Intended ONLY for non-root test harnesses.
     pub allow_self_owned: bool,
-}
-
-impl FileGuardPolicy {
-    /// Strict production policy for config files and custom CA bundles.
-    #[must_use]
-    pub const fn strict_config() -> Self {
-        Self {
-            require_executable: false,
-            allow_self_owned: false,
-        }
-    }
 }
 
 fn check_open_file_metadata(
@@ -117,12 +106,13 @@ fn check_open_file_metadata(
                 }
             }
         }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         let _ = (require_executable, forbid_owner_control, allow_self_owned);
+        Err(FileGuardError::CannotVerifyOwnership)
     }
-    Ok(())
 }
 
 /// Validates the parent directory of `path` against symlink swaps, group/world
@@ -175,12 +165,26 @@ pub fn check_parent_directory(
                 return Err(FileGuardError::ParentOwnedByCurrentUser);
             }
         }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         let _ = (forbid_owner_control, allow_self_owned);
+        Err(FileGuardError::CannotVerifyOwnership)
     }
-    Ok(())
+}
+
+/// Validates an already-opened file's `fstat` metadata and its parent directory
+/// under strict production hardening (eliminating open-check-reopen TOCTOU races).
+///
+/// # Errors
+/// Returns [`FileGuardError`] if the open file or parent directory fails any check.
+pub fn check_open_file_hardened(
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), FileGuardError> {
+    check_parent_directory(path, true, false)?;
+    check_open_file_metadata(meta, false, true, false)
 }
 
 /// Opens `path` with `O_NOFOLLOW` and enforces strict production non-writability
@@ -200,10 +204,7 @@ pub fn check_hardened_file(path: &Path, require_executable: bool) -> Result<(), 
 
 /// Opens `path` with `O_NOFOLLOW` and checks file and parent directory metadata
 /// under `policy`.
-///
-/// # Errors
-/// Returns [`FileGuardError`] if the file or parent directory fails any check.
-pub fn check_hardened_file_with_policy(
+pub(crate) fn check_hardened_file_with_policy(
     path: &Path,
     policy: FileGuardPolicy,
 ) -> Result<(), FileGuardError> {

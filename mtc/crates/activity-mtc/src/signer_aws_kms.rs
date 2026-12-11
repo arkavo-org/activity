@@ -22,6 +22,9 @@ use crate::fs_guard::check_hardened_file;
 use crate::keys::{MlDsaLevel, MlDsaPublicKey};
 use crate::signer::{Signer, SignerError, SignerRole};
 
+/// Maximum permitted AWS KMS request timeout in seconds (prevents `Instant` overflow/hangs).
+pub const MAX_AWS_KMS_TIMEOUT_SECS: u64 = 60;
+
 /// Configuration for the native AWS KMS ML-DSA mirror cosigner backend (`aws-kms`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,9 +99,9 @@ impl AwsKmsSigner {
     /// ML-DSA level or key usage, or the KMS endpoint is unreachable.
     pub fn open(role: SignerRole, config: &AwsKmsConfig) -> Result<Self, SignerError> {
         let timeout = match config.timeout_secs {
-            Some(0) => {
+            Some(secs) if !(1..=MAX_AWS_KMS_TIMEOUT_SECS).contains(&secs) => {
                 return Err(SignerError::Backend(
-                    "aws-kms timeout_secs must be at least 1",
+                    "aws-kms timeout_secs must be between 1 and 60",
                 ));
             }
             Some(secs) => Some(Duration::from_secs(secs)),
@@ -469,6 +472,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ca_file = dir.path().join("ca.pem");
         std::fs::write(&ca_file, b"-----BEGIN CERTIFICATE-----\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ca_file, std::fs::Permissions::from_mode(0o666))
+                .expect("chmod");
+        }
 
         let zero_timeout = AwsKmsConfig {
             region: "us-east-1".into(),
@@ -480,6 +489,12 @@ mod tests {
             allow_static_env_credentials: false,
         };
         assert!(AwsKmsSigner::open(SignerRole::MirrorCosigner, &zero_timeout).is_err());
+
+        let huge_timeout = AwsKmsConfig {
+            timeout_secs: Some(u64::MAX),
+            ..zero_timeout.clone()
+        };
+        assert!(AwsKmsSigner::open(SignerRole::MirrorCosigner, &huge_timeout).is_err());
 
         let bad_ca = AwsKmsConfig {
             ca_bundle: Some(ca_file),

@@ -12,12 +12,13 @@
 //! - Optional loopback `--admin-listen` exposing `/healthz`, `/readyz`, and
 //!   Prometheus `/metrics`, plus graceful `SIGTERM`/`SIGINT` connection drain.
 
+use activity_mtc::signer_aws_kms::MAX_AWS_KMS_TIMEOUT_SECS;
 use activity_mtc::{
     AwsKmsConfig, ConfigError, DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER,
     DEFAULT_MIRROR_TRUST_ANCHOR_ID, IdentityError, KeyError, KmsEnvelopeConfig,
     MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS, MAX_SUBMIT_CONNECTIONS, MirrorError,
     MirrorFileConfig, MirrorHandle, MirrorIdentity, MlDsaLevel, MlDsaPublicKey, Pkcs11Config,
-    SignerBackend, SignerConfig, SignerError, SignerRole, TlsError, check_hardened_file,
+    SignerBackend, SignerConfig, SignerError, SignerRole, TlsError, check_open_file_hardened,
     check_private_dir_permissions, ensure_path_outside_dir, load_cert_chain_spkis, load_server_tls,
     open_signer, require_distinct_spkis, serve_http_until, serve_tls_until,
 };
@@ -332,12 +333,22 @@ fn run(args: Args) -> Result<(), StartupError> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let file_cfg = match &args.config {
-        Some(path) => MirrorFileConfig::load(path)?,
-        None => MirrorFileConfig::default(),
+    let cli_dev_mode = args.dev_mode == Some(true);
+    let (file_cfg, config_meta) = match &args.config {
+        Some(path) => {
+            let (cfg, meta) = MirrorFileConfig::load_with_metadata(path, !cli_dev_mode)?;
+            (cfg, Some(meta))
+        }
+        None => (MirrorFileConfig::default(), None),
     };
     let resolved = resolve_config(&args, &file_cfg)?;
-    validate_config_file_hardening(args.config.as_deref(), &resolved)?;
+    validate_config_file_hardening(
+        cli_dev_mode,
+        args.config.as_deref(),
+        config_meta.as_ref(),
+        &file_cfg,
+        &resolved,
+    )?;
     let opened = open_runtime(&resolved)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -543,10 +554,10 @@ fn resolve_config(
     }
     if let SignerConfig::AwsKms(kms) = &signer
         && kms.allow_static_env_credentials
-        && !dev_mode
+        && args.dev_mode != Some(true)
     {
         return Err(StartupError::Validation(
-            "aws-kms allow_static_env_credentials is only permitted in --dev-mode; use EKS Pod Identity in production",
+            "aws-kms allow_static_env_credentials is only permitted with explicit CLI --dev-mode; use EKS Pod Identity or ECS Task IAM Role in production",
         ));
     }
 
@@ -656,31 +667,38 @@ fn has_aws_kms_flags(args: &Args, file_cfg: &MirrorFileConfig) -> bool {
         || args.mirror_aws_kms_endpoint_url.is_some()
         || args.mirror_aws_kms_ca_bundle.is_some()
         || args.mirror_aws_kms_timeout_secs.is_some()
-        || args.mirror_aws_kms_allow_static_env_credentials.is_some()
+        || args.mirror_aws_kms_allow_static_env_credentials == Some(true)
         || file_cfg.mirror_signer_aws_kms.is_some()
 }
 
 fn validate_config_file_hardening(
+    cli_dev_mode: bool,
     config_path: Option<&Path>,
+    config_meta: Option<&std::fs::Metadata>,
+    file_cfg: &MirrorFileConfig,
     resolved: &ResolvedConfig,
 ) -> Result<(), StartupError> {
-    if resolved.dev_mode {
+    // Only an explicit CLI `--dev-mode` exempts config-file hardening; TOML `dev_mode = true`
+    // inside the config file itself MUST NOT disable hardening of that same file.
+    if cli_dev_mode {
         return Ok(());
     }
-    let Some(cfg_path) = config_path else {
+    let (Some(cfg_path), Some(meta)) = (config_path, config_meta) else {
         return Ok(());
     };
-    if let SignerConfig::AwsKms(kms) = &resolved.signer
-        && (kms.endpoint_url.is_some() || kms.ca_bundle.is_some())
-        && let Err(err) = check_hardened_file(cfg_path, false)
-    {
+    let requires_hardened_cfg = file_cfg.mirror_signer_aws_kms.is_some()
+        || matches!(
+            &resolved.signer,
+            SignerConfig::AwsKms(kms) if kms.endpoint_url.is_some() || kms.ca_bundle.is_some()
+        );
+    if requires_hardened_cfg && let Err(err) = check_open_file_hardened(cfg_path, meta) {
         tracing::error!(
             path = %cfg_path.display(),
             error = %err.message(),
             "config_file.hardening_rejected"
         );
         return Err(StartupError::Validation(
-            "config file overriding aws-kms endpoint_url or ca_bundle must be hardened (non-symlink, non-writable, root/admin-owned)",
+            "config file configuring aws-kms (or overriding endpoint_url/ca_bundle) must be hardened (non-symlink, non-writable, root/admin-owned)",
         ));
     }
     Ok(())
@@ -875,9 +893,11 @@ fn resolve_signer_config(
             let timeout_secs = args
                 .mirror_aws_kms_timeout_secs
                 .or_else(|| base.and_then(|c| c.timeout_secs));
-            if timeout_secs == Some(0) {
+            if let Some(secs) = timeout_secs
+                && !(1..=MAX_AWS_KMS_TIMEOUT_SECS).contains(&secs)
+            {
                 return Err(StartupError::Validation(
-                    "aws-kms timeout_secs must be at least 1",
+                    "aws-kms timeout_secs must be between 1 and 60",
                 ));
             }
             let allow_static_env_credentials = args
@@ -2746,8 +2766,58 @@ kms_base64_output = true
         .unwrap();
         assert!(resolve_config(&mixed_sw_kms, &MirrorFileConfig::default()).is_err());
 
-        // 4. Zero timeout rejected.
-        let zero_timeout = Args::try_parse_from([
+        // 4. Zero and out-of-range (>60) timeouts rejected.
+        for bad_timeout in ["0", "61", "999999999999"] {
+            let bad_args = Args::try_parse_from([
+                "activity-mtcd",
+                "--dir",
+                "/tmp/mtcd-public",
+                "--ticket-key",
+                "/tmp/mtcd-private/ticket.key",
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1002",
+                "--mirror-signer-backend",
+                "aws-kms",
+                "--mirror-aws-kms-region",
+                "us-east-1",
+                "--mirror-aws-kms-key-id",
+                "arn:aws:kms:us-east-1:111122223333:key/mirror",
+                "--mirror-aws-kms-pinned-spki-sha256",
+                &pin,
+                "--mirror-aws-kms-timeout-secs",
+                bad_timeout,
+                "--ca-public",
+                "/tmp/mtcd-public/ca.spki.pem",
+            ])
+            .unwrap();
+            assert!(resolve_config(&bad_args, &MirrorFileConfig::default()).is_err());
+        }
+
+        // 5. TOML `dev_mode = true` MUST NOT enable `allow_static_env_credentials` without CLI `--dev-mode`.
+        let toml_dev_static = MirrorFileConfig::from_toml_str(&format!(
+            r#"
+dir = "/tmp/mtcd-public"
+ticket_key = "/tmp/mtcd-private/ticket.key"
+mirror_signer_backend = "aws-kms"
+ca_public_keys = ["/tmp/mtcd-public/ca.spki.pem"]
+dev_mode = true
+
+[mirror_signer_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/mirror"
+pinned_spki_sha256 = "{pin}"
+allow_static_env_credentials = true
+"#
+        ))
+        .unwrap();
+        let empty_args = Args::try_parse_from(["activity-mtcd"]).unwrap();
+        assert!(resolve_config(&empty_args, &toml_dev_static).is_err());
+
+        // 6. Custom ca_bundle in production requires --allow-software-signer-in-production
+        //    (blocks LocalStack/moto KMS emulators while AWS PrivateLink without ca_bundle passes).
+        let custom_ca_prod = Args::try_parse_from([
             "activity-mtcd",
             "--dir",
             "/tmp/mtcd-public",
@@ -2765,16 +2835,16 @@ kms_base64_output = true
             "arn:aws:kms:us-east-1:111122223333:key/mirror",
             "--mirror-aws-kms-pinned-spki-sha256",
             &pin,
-            "--mirror-aws-kms-timeout-secs",
-            "0",
+            "--mirror-aws-kms-ca-bundle",
+            "/etc/mtcd/emulator-ca.pem",
             "--ca-public",
             "/tmp/mtcd-public/ca.spki.pem",
         ])
         .unwrap();
-        assert!(resolve_config(&zero_timeout, &MirrorFileConfig::default()).is_err());
+        assert!(resolve_config(&custom_ca_prod, &MirrorFileConfig::default()).is_err());
 
-        // 5. Custom ca_bundle inside public --dir refused, and unhardened --config overriding
-        //    endpoint_url is refused outside --dev-mode.
+        // 7. Custom ca_bundle inside public --dir refused, and unhardened --config configuring
+        //    aws-kms or overriding endpoint_url is refused (even if TOML sets dev_mode = true!).
         let tmp = tempfile::tempdir().unwrap();
         let pub_dir = tmp.path().join("public");
         let priv_dir = tmp.path().join("private");
@@ -2782,6 +2852,12 @@ kms_base64_output = true
         fs::create_dir_all(&priv_dir).unwrap();
         let cfg_file = tmp.path().join("mirror.toml");
         fs::write(&cfg_file, b"# test config\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        let cfg_meta = fs::metadata(&cfg_file).unwrap();
         let bad_ca_bundle = pub_dir.join("ca.pem");
         fs::write(&bad_ca_bundle, b"pem").unwrap();
 
@@ -2805,6 +2881,7 @@ kms_base64_output = true
             &pin,
             "--mirror-aws-kms-ca-bundle",
             bad_ca_bundle.to_str().unwrap(),
+            "--allow-software-signer-in-production",
             "--ca-public",
             pub_dir.join("ca.spki.pem").to_str().unwrap(),
         ])
@@ -2838,8 +2915,49 @@ kms_base64_output = true
         .unwrap();
         let endpoint_resolved =
             resolve_config(&endpoint_args, &MirrorFileConfig::default()).unwrap();
-        assert!(validate_config_file_hardening(Some(&cfg_file), &endpoint_resolved).is_err());
-        // No endpoint_url or ca_bundle override: standard config file passes.
-        assert!(validate_config_file_hardening(Some(&cfg_file), &resolved).is_ok());
+        assert!(
+            validate_config_file_hardening(
+                false,
+                Some(&cfg_file),
+                Some(&cfg_meta),
+                &MirrorFileConfig::default(),
+                &endpoint_resolved,
+            )
+            .is_err()
+        );
+        // TOML-provided [mirror_signer_aws_kms] (even with TOML dev_mode = true) is rejected
+        // on an unhardened config file unless explicit CLI --dev-mode is passed!
+        assert!(
+            validate_config_file_hardening(
+                false,
+                Some(&cfg_file),
+                Some(&cfg_meta),
+                &toml_dev_static,
+                &resolved,
+            )
+            .is_err()
+        );
+        // Explicit CLI --dev-mode permits unhardened dev config file:
+        assert!(
+            validate_config_file_hardening(
+                true,
+                Some(&cfg_file),
+                Some(&cfg_meta),
+                &toml_dev_static,
+                &resolved,
+            )
+            .is_ok()
+        );
+        // No aws-kms table and no endpoint_url/ca_bundle override: standard config file passes.
+        assert!(
+            validate_config_file_hardening(
+                false,
+                Some(&cfg_file),
+                Some(&cfg_meta),
+                &MirrorFileConfig::default(),
+                &resolved,
+            )
+            .is_ok()
+        );
     }
 }

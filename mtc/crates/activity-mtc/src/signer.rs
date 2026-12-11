@@ -175,15 +175,17 @@ impl SignerConfig {
     }
 
     /// Returns `true` when private-key custody relies solely on local filesystem
-    /// files (raw software key/seed, or a `kms-envelope` unwrapped by a local
-    /// `passphrase_file` or `kek_file` rather than an external `kms_command`, HSM,
-    /// or native AWS KMS).
+    /// files (raw software key/seed, a `kms-envelope` unwrapped by a local
+    /// `passphrase_file` or `kek_file`, or an `aws-kms` backend configured with a
+    /// custom `ca_bundle` that could point at a local KMS emulator rather than
+    /// Amazon-rooted AWS KMS / PrivateLink endpoints).
     #[must_use]
     pub const fn requires_production_opt_in(&self) -> bool {
         match self {
             Self::Software { .. } | Self::SoftwareSeed { .. } => true,
             Self::KmsEnvelope(cfg) => cfg.kms_command.is_none(),
-            Self::Pkcs11(_) | Self::AwsKms(_) => false,
+            Self::Pkcs11(_) => false,
+            Self::AwsKms(cfg) => cfg.ca_bundle.is_some(),
         }
     }
 }
