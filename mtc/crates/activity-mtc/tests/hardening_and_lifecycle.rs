@@ -728,11 +728,65 @@ async fn daemon_split_listeners_permissions_relative_ticket_and_sigterm_drain() 
     let public_client = Arc::new(build_client_config(server_roots.clone(), None).unwrap());
     let submit_client = Arc::new(
         build_client_config(
-            server_roots,
+            server_roots.clone(),
             Some((vec![ca_client_cert], private_key_der(&ca_client_key))),
         )
         .unwrap(),
     );
+    // Untrusted client cert from a separate client-auth root (e.g. RA->CA root).
+    let wrong_client_root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let wrong_client_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+    let wrong_client_cert = build_leaf_cert(
+        "ra.mtcd.local",
+        6,
+        &wrong_client_key,
+        "other-client-root",
+        &wrong_client_root_key,
+        false,
+    );
+    let wrong_submit_client = Arc::new(
+        build_client_config(
+            server_roots,
+            Some((vec![wrong_client_cert], private_key_der(&wrong_client_key))),
+        )
+        .unwrap(),
+    );
+
+    // Submission listener MUST reject unauthenticated and wrong-root clients (mTLS).
+    for (label, bad_client) in [
+        ("no client cert", Arc::clone(&public_client)),
+        ("wrong client-auth root", wrong_submit_client),
+    ] {
+        let tcp = TcpStream::connect(submit_addr).await.unwrap();
+        let failed = match TlsConnector::from(bad_client)
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+            .await
+        {
+            Err(_) => true,
+            Ok(tls) => {
+                match hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls)).await
+                {
+                    Err(_) => true,
+                    Ok((mut sender, conn)) => {
+                        let conn_task = tokio::spawn(conn);
+                        let req = Request::builder()
+                            .method(Method::POST)
+                            .uri("/mtc/mirror/landmarks")
+                            .header(http::header::HOST, "127.0.0.1")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp_res = sender.send_request(req).await;
+                        conn_task.abort();
+                        resp_res.is_err()
+                    }
+                }
+            }
+        };
+        assert!(
+            failed,
+            "submit mTLS listener must reject {label} with TLS alert"
+        );
+    }
 
     // Public listener MUST return 404 for every POST /mtc/mirror/* route.
     for path in [

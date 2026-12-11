@@ -20,7 +20,8 @@ use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
 
 use crate::durable::read_regular_nofollow;
 use crate::keys::{
-    KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, extract_cert_spki_der, read_private_bytes,
+    KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, MlDsaPublicKey, extract_cert_spki_der,
+    read_private_bytes,
 };
 
 /// Maximum certificate or root bundle PEM size accepted at startup.
@@ -147,6 +148,8 @@ pub fn load_root_store(path: &Path) -> Result<RootCertStore, TlsError> {
     let certs = load_cert_chain(path)?;
     let mut store = RootCertStore::empty();
     for cert in certs {
+        let spki = extract_cert_spki_der(cert.as_ref())?;
+        let _ = MlDsaPublicKey::from_spki_der(&spki)?;
         store.add(cert)?;
     }
     Ok(store)
