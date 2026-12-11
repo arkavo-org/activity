@@ -148,7 +148,7 @@ dependencies = [
 [[package]]
 name = "arkavo-aws"
 version = "0.1.1"
-source = "git+https://github.com/arkavo-org/certificate-authority?rev=4396df985f18c1ff7f4151209a1ad6d1bdca72a3#4396df985f18c1ff7f4151209a1ad6d1bdca72a3"
+source = "git+https://github.com/arkavo-org/certificate-authority?rev=0a235e109d46734f58a820c3e890b9eb32798d1f#0a235e109d46734f58a820c3e890b9eb32798d1f"
 dependencies = [
  "aws-lc-rs",
  "base64",
