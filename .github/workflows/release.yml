@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build activity-mtcd (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: mtc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100
+        run: rustup toolchain install 1.100 --profile minimal
+
+      - name: Run test suite before release build
+        run: |
+          cargo +1.100 test -p activity-mtc --locked
+          cargo +1.100 build -p pkcs11-test-token --locked
+          cargo +1.100 test -p activity-mtc --features pkcs11 --locked
+
+      - name: Build reproducible release binary
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${HOME}/.cargo=/cargo --remap-path-prefix=${HOME}/.rustup=/rustup -C symbol-mangling-version=v0"
+          SAFE_REF="${GITHUB_REF_NAME//\//-}"
+          cargo +1.100 build --release --locked --target "${{ matrix.target }}" \
+            -p activity-mtc --features pkcs11 --bin activity-mtcd
+
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/activity-mtcd" dist/stage/activity-mtcd
+          chmod 0755 dist/stage/activity-mtcd
+
+          ARCHIVE="activity-mtcd-${SAFE_REF}-${{ matrix.target }}.tar.gz"
+          tar --sort=name \
+              --mtime="@${SOURCE_DATE_EPOCH}" \
+              --owner=0 --group=0 --numeric-owner \
+              -cf - -C dist/stage activity-mtcd \
+              | gzip -n -9 > "dist/${ARCHIVE}"
+
+          cp dist/stage/activity-mtcd "dist/activity-mtcd-${{ matrix.target }}"
+          rm -rf dist/stage
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: mtc/dist/*
+          if-no-files-found: error
+
+  sbom:
+    name: Generate SBOMs
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sanitize ref name for filenames
+        run: |
+          mkdir -p sbom
+          echo "SAFE_REF=${GITHUB_REF_NAME//\//-}" >> "${GITHUB_ENV}"
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@78fc58e266e87a38d4194b2137a3d4e9bcaf7ca1 # v0.17.10
+        with:
+          path: mtc
+          format: cyclonedx-json
+          output-file: sbom/activity-mtcd-${{ env.SAFE_REF }}.cdx.json
+          upload-artifact: false
+
+      - name: Generate SPDX JSON SBOM
+        uses: anchore/sbom-action@78fc58e266e87a38d4194b2137a3d4e9bcaf7ca1 # v0.17.10
+        with:
+          path: mtc
+          format: spdx-json
+          output-file: sbom/activity-mtcd-${{ env.SAFE_REF }}.spdx.json
+          upload-artifact: false
+
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-sbom
+          path: sbom/*
+          if-no-files-found: error
+
+  sign-and-publish:
+    name: Checksums, Cosign, SLSA & Publish
+    needs: [build, sbom]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release and SBOM artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS
+        working-directory: dist
+        run: |
+          LC_ALL=C sha256sum \
+            activity-mtcd-*.tar.gz \
+            activity-mtcd-*-unknown-linux-gnu \
+            *.cdx.json \
+            *.spdx.json \
+            > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Sign release artifacts and SHA256SUMS with Cosign (keyless OIDC)
+        working-directory: dist
+        run: |
+          for file in SHA256SUMS activity-mtcd-*.tar.gz activity-mtcd-*-unknown-linux-gnu *.cdx.json *.spdx.json; do
+            cosign sign-blob --yes \
+              --bundle "${file}.sigstore.json" \
+              "${file}"
+          done
+
+      - name: Generate SLSA build provenance attestations
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: |
+            dist/SHA256SUMS
+            dist/activity-mtcd-*.tar.gz
+            dist/activity-mtcd-*-unknown-linux-gnu
+            dist/*.cdx.json
+            dist/*.spdx.json
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber -R "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "activity-mtcd ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

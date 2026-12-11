@@ -9,7 +9,7 @@
 use crate::error::MirrorError;
 use crate::keys::{KeyError, read_private_bytes};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read as _, Write};
 use std::path::{Component, Path, PathBuf};
 use tlog_tiles::{PathElem, TlogTile};
 use zeroize::Zeroizing;
@@ -69,6 +69,35 @@ pub(crate) fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, MirrorErro
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Reads a regular non-symlink file with a hard byte cap (`O_NOFOLLOW | O_NONBLOCK` on Unix).
+pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let mut out = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok(out)
 }
 
 pub(crate) fn encode_bundle(entries: &[Vec<u8>]) -> Result<Vec<u8>, MirrorError> {
@@ -240,19 +269,26 @@ pub(crate) fn load_or_create_ticket_key_at(
     public_dir: &Path,
     ticket_key_path: &Path,
 ) -> Result<Zeroizing<[u8; 32]>, MirrorError> {
-    validate_ticket_key_path_outside_dir(public_dir, ticket_key_path)?;
-    if let Some(parent) = ticket_key_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        check_private_dir_permissions(parent)?;
-    }
-    match read_private_bytes(ticket_key_path, 32) {
+    let abs_ticket_key = absolutize_path(ticket_key_path)?;
+    validate_ticket_key_path_outside_dir(public_dir, &abs_ticket_key)?;
+    let parent = abs_ticket_key.parent().ok_or_else(|| {
+        MirrorError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            "ticket key path has no parent directory",
+        ))
+    })?;
+    check_private_dir_permissions(parent)?;
+    match read_private_bytes(&abs_ticket_key, 32) {
         Ok(bytes) => parse_ticket_key_bytes(&bytes),
         Err(KeyError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            create_ticket_key_at(public_dir, ticket_key_path)
+            create_ticket_key_at(public_dir, &abs_ticket_key)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn absolutize_path(path: &Path) -> io::Result<PathBuf> {
+    Ok(normalize_lexical(&std::path::absolute(path)?))
 }
 
 fn parse_ticket_key_bytes(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, MirrorError> {

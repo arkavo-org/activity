@@ -66,3 +66,39 @@ cargo run --bin activity-verify -- log \
 ```
 
 `inclusion --index <n>` checks one entry. `consistency --old <checkpoint file>` checks that nothing covered by an older checkpoint was changed or removed.
+
+## Mirror the MTC CA's log (`activity-mtcd`)
+
+`mtc/` holds `activity-mtcd`, an independent [tlog-mirror](https://c2sp.org/tlog-mirror) and cosigner for Arkavo's Merkle Tree Certificate CA. It is its own Cargo workspace (`exclude = ["mtc"]`) because MTC logs hash with **SHA-256** and the crates above use **SHA-384** (`azul`'s `sha384` feature is crate-global).
+
+### Features & security boundaries
+- **Pluggable cosigner backends:** `software` (`0600` ML-DSA-44 PKCS#8 PEM or legacy 32-byte seed), `kms-envelope` (AES-256-GCM sealed key with external KMS command, local KEK, or PBKDF2 passphrase), and feature-gated `pkcs11` HSM. Local-disk signers are refused outside `--dev-mode` unless `--allow-software-signer-in-production` (alias `--allow-local-signer-in-production`) is explicitly set.
+- **Secret isolation:** `ticket.key` (`--ticket-key` or `--private-state-dir`), signer keys/envelopes/PINs, and TLS keys must live strictly outside `--dir` with `0600` + `O_NOFOLLOW` permissions and pairwise SPKI distinctness across all configured keys.
+- **Parameterized Trust Anchor IDs:** `--ca-trust-anchor-id`, `--mirror-trust-anchor-id`, and `--log-number` (default `1`) derive cosigner names, log origin (`oid/1.3.6.1.4.1.<ca_id>.0.<log_number>`), and public routes (`/mtc/ca/<ca_id>/<log_number>/*` and `/mtc/<origin_hash>/*`). Documentation PEN `32473.*` is refused outside `--dev-mode` unless `--allow-documentation-pen` is set.
+- **Split routers, PQ-TLS 1.3 & runtime isolation:**
+  - Submission (`--listen`, default `127.0.0.1:8701`): mounts **only** `POST /mtc/mirror/add-checkpoint`, `POST /mtc/mirror/add-entries`, `POST /mtc/mirror/sign-subtree`, and authenticated ML-DSA-87 `COSE_Sign1` `POST /mtc/mirror/landmarks` (`--log-operator-spki`), secured with `--submit-cert`/`--submit-key` and optional mTLS `--submit-client-auth-root`.
+  - Public tiles (`--public-listen`): mounts **only** read-only `GET` checkpoint, landmarks, and tile endpoints inside an isolated bounded Tokio runtime with separate `--public-cert`/`--public-key` (`POST /mtc/mirror/*` returns `404`). Both TLS listeners enforce TLS 1.3 with `X25519MLKEM768`/`MLKEM1024` and ML-DSA keys only.
+  - Admin (`--admin-listen`, optional loopback): serves plain HTTP `/healthz`, `/readyz`, and Prometheus `/metrics`. Supports strict `--config <PATH>` TOML configuration with CLI overrides and graceful `SIGTERM`/`SIGINT` connection draining.
+
+```sh
+cd mtc
+cargo run --bin activity-mtcd -- \
+  --dir mtc-public \
+  --private-state-dir mtc-private \
+  --ca-trust-anchor-id 54321.1001 \
+  --mirror-trust-anchor-id 54321.1002 \
+  --log-number 1 \
+  --mirror-key mtc-private/mirror.pem \
+  --ca-public ca.spki.pem \
+  --log-operator-spki log-operator.spki.pem \
+  --listen 127.0.0.1:8701 \
+  --submit-cert submit.cert.pem --submit-key mtc-private/submit.key.pem \
+  --submit-client-auth-root client-root.pem \
+  --public-listen 127.0.0.1:8700 \
+  --public-cert public.cert.pem --public-key mtc-private/public.key.pem \
+  --admin-listen 127.0.0.1:8702 \
+  --allow-software-signer-in-production
+```
+
+For local development on loopback with documentation PEN `32473.*` and plain HTTP, pass `--dev-mode`.
+

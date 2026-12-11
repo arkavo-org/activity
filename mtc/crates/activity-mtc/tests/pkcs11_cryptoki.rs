@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use activity_mtc::keys::{KeyError, write_private_file};
 use activity_mtc::{
-    CA_COSIGNER_NAME, LOG_ORIGIN, MIRROR_COSIGNER_NAME, MirrorHandle, MlDsaKey, MlDsaLevel,
-    Pkcs11Config, Pkcs11Signer, Signer, SignerError, SignerRole,
+    MirrorHandle, MirrorIdentity, MlDsaKey, MlDsaLevel, Pkcs11Config, Pkcs11Signer, Signer,
+    SignerError, SignerRole,
 };
 use aws_lc_rs::signature::{ML_DSA_44, UnparsedPublicKey};
 use axum::body::Body;
@@ -212,16 +212,18 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     ));
 
     // 3. Full mirror handshake backed by real CryptokiSession signing over CKM_ML_DSA.
+    let identity = MirrorIdentity::new("54321.1001", "54321.1002", 1).unwrap();
     let ca_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let handle = MirrorHandle::open(
         &dir.path().join("public"),
         &dir.path().join("private/ticket.key"),
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&signer) as Arc<dyn Signer>,
         vec![ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app = handle.router();
+    let app = handle.submission_router();
 
     let entries: Vec<Vec<u8>> = (0..4u64)
         .map(|i| format!("pkcs11-entry-{i}").into_bytes())
@@ -251,9 +253,10 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
         }
     }
     let root = tree_hash(4, &Reader(&hashes)).unwrap();
-    let text = CheckpointText::new(LOG_ORIGIN, 4, root, &[]).unwrap();
-    let ca_name = KeyName::new(CA_COSIGNER_NAME.to_owned()).unwrap();
-    let ca_msg = build_cosigned_message(&ca_name, 1_700_000_000, LOG_ORIGIN, 0, 4, &root);
+    let text = CheckpointText::new(identity.log_origin(), 4, root, &[]).unwrap();
+    let ca_name = KeyName::new(identity.ca_cosigner_name().to_owned()).unwrap();
+    let ca_msg =
+        build_cosigned_message(&ca_name, 1_700_000_000, identity.log_origin(), 0, 4, &root);
     let ca_raw = ca_key.sign(&ca_msg).unwrap();
     let ca_id = signed_note::compute_key_id(
         &ca_name,
@@ -289,7 +292,7 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     };
     let mut upload = Vec::new();
     AddEntriesRequestHeader {
-        log_origin: LOG_ORIGIN.to_owned(),
+        log_origin: identity.log_origin().to_owned(),
         upload_start: 0,
         upload_end: 4,
         ticket: Vec::new(),
@@ -335,8 +338,8 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     let sub_sig = parse_sign_subtree_response(&sub_body).unwrap();
 
     // Verify Cryptoki-produced subtree signature via mtc-rustls raw aws-lc-rs path.
-    let mirror_name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap();
-    let expected_msg = build_cosigned_message(&mirror_name, 0, LOG_ORIGIN, 0, 4, &root);
+    let mirror_name = KeyName::new(identity.mirror_cosigner_name().to_owned()).unwrap();
+    let expected_msg = build_cosigned_message(&mirror_name, 0, identity.log_origin(), 0, 4, &root);
     UnparsedPublicKey::new(&ML_DSA_44, signer.public_key().raw())
         .verify(&expected_msg, &sub_sig)
         .expect("real Cryptoki CKM_ML_DSA signature must verify under aws-lc-rs");

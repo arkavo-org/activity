@@ -1,0 +1,256 @@
+//! TLS 1.3 configurations restricted to post-quantum key exchange and ML-DSA
+//! authentication for `activity-mtcd` submission and public listeners.
+//!
+//! - Protocol: TLS 1.3 only.
+//! - Key exchange: `X25519MLKEM768` and `MLKEM1024` only (no classical fallback).
+//! - Server and mTLS client authentication: ML-DSA-44/65/87 (PKCS#8) only.
+
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::sync::Arc;
+
+use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::{CryptoProvider, KeyProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
+use rustls::server::WebPkiClientVerifier;
+use rustls::sign::SigningKey;
+use rustls::{ClientConfig, RootCertStore, ServerConfig, SignatureScheme};
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
+
+use crate::durable::read_regular_nofollow;
+use crate::keys::{
+    KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, extract_cert_spki_der, read_private_bytes,
+};
+
+/// Maximum certificate or root bundle PEM size accepted at startup.
+pub const MAX_TLS_CERT_PEM_BYTES: u64 = 256 * 1024;
+
+static PQ_SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[ML_DSA_44, ML_DSA_65, ML_DSA_87],
+    mapping: &[
+        (SignatureScheme::ML_DSA_44, &[ML_DSA_44]),
+        (SignatureScheme::ML_DSA_65, &[ML_DSA_65]),
+        (SignatureScheme::ML_DSA_87, &[ML_DSA_87]),
+    ],
+};
+
+/// Errors loading or constructing PQ-TLS configurations.
+#[derive(Debug, thiserror::Error)]
+pub enum TlsError {
+    /// Key permission, symlink, or SPKI extraction error.
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    /// File I/O or PEM parsing error.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// `rustls` rejected the certificate, key, or verifier.
+    #[error("TLS configuration: {0}")]
+    Rustls(#[from] rustls::Error),
+    /// Client/server verifier construction failed.
+    #[error("TLS verifier: {0}")]
+    Verifier(String),
+    /// Certificate/key consistency validation error.
+    #[error("{0}")]
+    Validation(&'static str),
+}
+
+/// Restricts TLS private keys strictly to PKCS#8 ML-DSA keys.
+#[derive(Debug)]
+struct MlDsaKeyProvider;
+
+impl KeyProvider for MlDsaKeyProvider {
+    fn load_private_key(
+        &self,
+        key_der: PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn SigningKey>, rustls::Error> {
+        if !matches!(key_der, PrivateKeyDer::Pkcs8(_)) {
+            return Err(rustls::Error::General(
+                "only PKCS#8 ML-DSA private keys are allowed".into(),
+            ));
+        }
+        let key = aws_lc_rs::default_provider()
+            .key_provider
+            .load_private_key(key_der)?;
+        if key
+            .choose_scheme(&[
+                SignatureScheme::ML_DSA_44,
+                SignatureScheme::ML_DSA_65,
+                SignatureScheme::ML_DSA_87,
+            ])
+            .is_none()
+        {
+            return Err(rustls::Error::General(
+                "non-ML-DSA TLS signing key rejected".into(),
+            ));
+        }
+        Ok(key)
+    }
+}
+
+/// The `aws-lc-rs` crypto provider narrowed to TLS 1.3 suites, hybrid/PQ key
+/// exchange (`X25519MLKEM768` / `MLKEM1024`), ML-DSA signing keys, and ML-DSA
+/// signature verification.
+#[must_use]
+pub fn pq_provider() -> CryptoProvider {
+    let base = aws_lc_rs::default_provider();
+    CryptoProvider {
+        cipher_suites: vec![
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        kx_groups: vec![
+            aws_lc_rs::kx_group::X25519MLKEM768,
+            aws_lc_rs::kx_group::MLKEM1024,
+        ],
+        signature_verification_algorithms: PQ_SIGNATURE_ALGORITHMS,
+        key_provider: &MlDsaKeyProvider,
+        ..base
+    }
+}
+
+/// Reads all PEM `CERTIFICATE` blocks from `path` with `O_NOFOLLOW` and a strict size cap.
+///
+/// # Errors
+/// Fails on I/O, symlink/non-regular file, oversized file, invalid PEM, or empty certificate list.
+pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    let cert_pem = read_regular_nofollow(path, MAX_TLS_CERT_PEM_BYTES)?;
+    let certs = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
+    if certs.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "tls certificate").into());
+    }
+    Ok(certs)
+}
+
+/// Extracts SPKI DER bytes from every PEM certificate in `path` (enforcing `O_NOFOLLOW` and size cap).
+///
+/// # Errors
+/// Fails if the file cannot be read, contains invalid PEM, or any certificate has an invalid SPKI.
+pub fn load_cert_chain_spkis(path: &Path) -> Result<Vec<Vec<u8>>, TlsError> {
+    let certs = load_cert_chain(path)?;
+    let mut spkis = Vec::with_capacity(certs.len());
+    for cert in certs {
+        spkis.push(extract_cert_spki_der(cert.as_ref())?);
+    }
+    Ok(spkis)
+}
+
+/// Builds a [`RootCertStore`] from PEM certificates at `path`.
+///
+/// # Errors
+/// Fails if the file cannot be read, contains no certificates, or any
+/// certificate is rejected by `rustls`.
+pub fn load_root_store(path: &Path) -> Result<RootCertStore, TlsError> {
+    let certs = load_cert_chain(path)?;
+    let mut store = RootCertStore::empty();
+    for cert in certs {
+        store.add(cert)?;
+    }
+    Ok(store)
+}
+
+/// Loads a PQ-TLS 1.3 [`ServerConfig`] from `cert_path` and `key_path` (mode
+/// `0600`, `O_NOFOLLOW`, PKCS#8 ML-DSA matching the leaf certificate SPKI),
+/// optionally enforcing mutual TLS against `client_auth_root`.
+///
+/// Returns `(server_config, leaf_spki_der)` for startup pairwise SPKI
+/// distinctness checks.
+///
+/// # Errors
+/// Fails closed on bad permissions/symlinks, non-ML-DSA keys, leaf SPKI
+/// mismatch, invalid client-auth root, or rustls configuration errors.
+pub fn load_server_tls(
+    cert_path: &Path,
+    key_path: &Path,
+    client_auth_root: Option<&Path>,
+) -> Result<(Arc<ServerConfig>, Vec<u8>), TlsError> {
+    if CryptoProvider::get_default().is_none() {
+        let _ = pq_provider().install_default();
+    }
+    let certs = load_cert_chain(cert_path)?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "tls certificate"))?;
+    let leaf_spki = extract_cert_spki_der(leaf.as_ref())?;
+
+    // Enforce strict 0600 + O_NOFOLLOW + O_NONBLOCK on the TLS private key.
+    let key_pem = read_private_bytes(key_path, MAX_PRIVATE_KEY_FILE_BYTES)?;
+    let key = PrivateKeyDer::from_pem_slice(&key_pem)
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
+    let PrivateKeyDer::Pkcs8(pkcs8) = &key else {
+        return Err(TlsError::Validation(
+            "tls private key must be PKCS#8 ML-DSA PEM",
+        ));
+    };
+    let ml_dsa_key = MlDsaKey::from_pkcs8_der_any(pkcs8.secret_pkcs8_der())
+        .map_err(|_| TlsError::Validation("tls private key must be ML-DSA-44/65/87 PKCS#8"))?;
+    if ml_dsa_key.public_key().spki_der() != leaf_spki {
+        return Err(TlsError::Validation(
+            "tls private key does not match tls leaf certificate SPKI",
+        ));
+    }
+
+    let client_roots = match client_auth_root {
+        Some(path) => Some(load_root_store(path)?),
+        None => None,
+    };
+
+    let config = build_server_config(certs, key, client_roots)?;
+    Ok((Arc::new(config), leaf_spki))
+}
+
+/// Builds a PQ-TLS 1.3 [`ServerConfig`] from in-memory certificates, key, and
+/// optional mTLS client trust store.
+///
+/// # Errors
+/// Fails if `rustls` rejects the configuration or client verifier.
+pub fn build_server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    client_roots: Option<RootCertStore>,
+) -> Result<ServerConfig, TlsError> {
+    let provider = Arc::new(pq_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let mut config = match client_roots {
+        Some(roots) => {
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|err| TlsError::Verifier(err.to_string()))?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)?
+        }
+        None => builder.with_no_client_auth().with_single_cert(certs, key)?,
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+/// Builds a PQ-TLS 1.3 [`ClientConfig`] trusting `roots`, optionally presenting
+/// an ML-DSA client identity for mTLS.
+///
+/// # Errors
+/// Fails if `rustls` rejects the configuration or server verifier.
+pub fn build_client_config(
+    roots: RootCertStore,
+    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> Result<ClientConfig, TlsError> {
+    let provider = Arc::new(pq_provider());
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .map_err(|err| TlsError::Verifier(err.to_string()))?;
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_webpki_verifier(verifier);
+    let mut config = match identity {
+        Some((chain, key)) => builder.with_client_auth_cert(chain, key)?,
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}

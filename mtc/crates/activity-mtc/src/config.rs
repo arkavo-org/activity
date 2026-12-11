@@ -51,7 +51,21 @@ pub struct MirrorFileConfig {
     /// Dedicated private state directory (outside `dir`) storing `ticket.key`.
     #[serde(default)]
     pub private_state_dir: Option<PathBuf>,
-    /// Log origin line.
+
+    // --- Trust Anchor Identity (#10) ---
+    /// CA Trust Anchor ID (`RELATIVE-OID`, e.g. `54321.1001`).
+    #[serde(default)]
+    pub ca_trust_anchor_id: Option<String>,
+    /// Mirror Trust Anchor ID (`RELATIVE-OID`, e.g. `54321.1002`).
+    #[serde(default)]
+    pub mirror_trust_anchor_id: Option<String>,
+    /// Issuance log number (`>= 1`, default `1`).
+    #[serde(default)]
+    pub log_number: Option<u16>,
+    /// Explicit opt-in allowing documentation PEN `32473.*` outside `--dev-mode`.
+    #[serde(default)]
+    pub allow_documentation_pen: Option<bool>,
+    /// Optional explicit log origin (must match derived `oid/1.3.6.1.4.1.<ca_id>.0.<log_number>`).
     #[serde(default)]
     pub origin: Option<String>,
 
@@ -71,34 +85,49 @@ pub struct MirrorFileConfig {
     /// Envelope-sealed key configuration (when `mirror_signer_backend = "kms-envelope"`).
     #[serde(default)]
     pub mirror_signer_envelope: Option<KmsEnvelopeConfig>,
-    /// Explicit dev/test mode opt-in (loopback only; allows `software` signer).
+    /// Explicit dev/test mode opt-in (loopback only; allows local signers and documentation PEN).
     #[serde(default)]
     pub dev_mode: Option<bool>,
-    /// Explicit production opt-in allowing `software` signer outside dev/test mode.
-    #[serde(default)]
+    /// Explicit production opt-in allowing local-disk signers outside dev/test mode.
+    #[serde(default, alias = "allow_local_signer_in_production")]
     pub allow_software_signer_in_production: Option<bool>,
 
-    // --- CA Cosigner & Key Distinctness (#14) ---
+    // --- CA Cosigner, Log Operator & Key Distinctness (#11, #14) ---
     /// Active and retiring CA cosigner ML-DSA-44 SPKI PEM paths (`PUBLIC KEY`).
     #[serde(default)]
     pub ca_public_keys: Option<Vec<PathBuf>>,
-    /// Optional log-operator ML-DSA-87 SPKI PEM path for startup pairwise key distinctness.
+    /// Optional log-operator ML-DSA-87 SPKI PEM path authenticating `POST /mtc/mirror/landmarks`.
     #[serde(default)]
     pub log_operator_spki: Option<PathBuf>,
 
-    // --- Network & TLS ---
-    /// Submission listener socket address.
+    // --- Split Listeners, Separate TLS & Operational Admin (#12) ---
+    /// Submission listener socket address (`POST /mtc/mirror/*` only).
     #[serde(default)]
     pub listen: Option<SocketAddr>,
-    /// Public tile listener socket address (paired with `tls_cert` and `tls_key`).
+    /// Public tile listener socket address (read-only `GET` checkpoint/tile/landmarks only).
     #[serde(default)]
     pub public_listen: Option<SocketAddr>,
-    /// TLS certificate chain PEM path.
+    /// Optional loopback/admin plain HTTP listener (`/healthz`, `/readyz`, `/metrics`).
     #[serde(default)]
-    pub tls_cert: Option<PathBuf>,
-    /// TLS private key PEM path (mode `0600`, `O_NOFOLLOW`).
+    pub admin_listen: Option<SocketAddr>,
+    /// Bounded graceful shutdown drain timeout in seconds (default `15`).
     #[serde(default)]
-    pub tls_key: Option<PathBuf>,
+    pub shutdown_timeout_secs: Option<u64>,
+    /// Submission listener TLS certificate chain PEM path.
+    #[serde(default)]
+    pub submit_cert: Option<PathBuf>,
+    /// Submission listener TLS private key PEM path (mode `0600`, `O_NOFOLLOW`, ML-DSA PKCS#8).
+    #[serde(default)]
+    pub submit_key: Option<PathBuf>,
+    /// Optional mTLS client-auth root CA PEM for the submission listener.
+    #[serde(default, alias = "client_auth_root")]
+    pub submit_client_auth_root: Option<PathBuf>,
+    /// Public listener TLS certificate chain PEM path.
+    #[serde(default)]
+    pub public_cert: Option<PathBuf>,
+    /// Public listener TLS private key PEM path (mode `0600`, `O_NOFOLLOW`, ML-DSA PKCS#8).
+    #[serde(default)]
+    pub public_key: Option<PathBuf>,
 }
 
 impl MirrorFileConfig {

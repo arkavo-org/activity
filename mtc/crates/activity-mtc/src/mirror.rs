@@ -1,4 +1,5 @@
-//! Pending checkpoint, entry packages, and the published mirror note.
+//! Pending checkpoint, entry packages, authenticated landmarks, and the
+//! published mirror note.
 //!
 //! `add-checkpoint` stores the CA-signed note and does not cosign. The mirror
 //! key signs only after every entry through that size is durable.
@@ -8,35 +9,43 @@
 //! CA verifying keys may be configured for zero-downtime CA cosigner rotation
 //! while preserving strict monotonic progression and anti-equivocation across
 //! all keys.
+//!
+//! Public read paths (`GET checkpoint`, `GET landmarks`, `GET tile/...`,
+//! `/readyz`, `/metrics`) never contend on the submission mutex.
 
+use crate::EMPTY_LANDMARKS;
 use crate::durable::{
     create_dir_durably, load_entries, load_or_create_ticket_key_at, read_frontier, read_if_present,
-    u64_len, write_durably, write_frontier,
+    read_regular_nofollow, u64_len, write_durably, write_frontier,
 };
 use crate::error::MirrorError;
+use crate::identity::MirrorIdentity;
 use crate::keys::{KeyError, MlDsaLevel, MlDsaPublicKey, SubtreeV1Verifier};
+use crate::landmarks::{
+    LandmarkDocument, LandmarksCoseError, LandmarksTransitionError, verify_landmarks_cose,
+};
+use crate::metrics::{MirrorGaugeSnapshot, MirrorMetrics};
 use crate::signer::{Signer, SignerError, SignerRole, require_distinct_spkis};
 use crate::tree::{self, MapReader};
-use crate::{CA_COSIGNER_NAME, EMPTY_LANDMARKS, MIRROR_COSIGNER_NAME, origin_hash};
 use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteVerifier, VerifierList};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tlog_checkpoint::CheckpointText;
-use tlog_core::{EMPTY_HASH, Hash, Subtree, tree_hash};
+use tlog_core::{EMPTY_HASH, Hash, Subtree, tree_hash, verify_subtree_consistency_proof};
 use tlog_cosignature::subtree_v1::{build_cosigned_message, checkpoint_cosignature};
 use tlog_mirror::{
     AddEntriesRequestHeader, EntryPackage, MirrorInfo, PACKAGE_ALIGNMENT, TicketSealer,
 };
 use tlog_tiles::{PathElem, Tile, TlogTile};
 use tlog_witness::{
-    CheckpointState, CheckpointTransitionError, SignSubtreeValidationError,
-    serialize_add_checkpoint_response, serialize_sign_subtree_response,
-    validate_add_checkpoint_request, validate_checkpoint_transition, validate_sign_subtree_proof,
-    validate_sign_subtree_request, verify_trusted_checkpoint_signature,
+    CheckpointState, CheckpointTransitionError, MAX_CHECKPOINT_SIGNATURES,
+    parse_sign_subtree_request, serialize_add_checkpoint_response, serialize_sign_subtree_response,
+    validate_add_checkpoint_request, validate_checkpoint_transition,
+    verify_trusted_checkpoint_signature,
 };
 
 const KNOWN_LIMIT: usize = 8;
@@ -81,6 +90,16 @@ pub(crate) enum SignSubtree {
     Forbidden,
     BadRequest,
     Unprocessable,
+}
+
+pub(crate) enum UpdateLandmarks {
+    Stored,
+    Forbidden,
+    BadRequest,
+    PayloadTooLarge,
+    Rollback,
+    AheadOfCommittedTree,
+    Equivocation,
 }
 
 /// Role-bound `subtree/v1` mirror cosigner backed by [`Signer`].
@@ -182,101 +201,266 @@ impl MirrorCosigner {
     }
 }
 
+/// Lock-isolated read snapshot served on the public tile/checkpoint/landmarks
+/// listener and admin `/readyz` + `/metrics` endpoints without taking the
+/// submission mutex.
+struct PublishedSnapshot {
+    checkpoint: Option<Vec<u8>>,
+    landmarks: Vec<u8>,
+    gauges: MirrorGaugeSnapshot,
+}
+
 struct Mirror {
     dir: PathBuf,
-    origin: String,
-    origin_hash: String,
+    identity: MirrorIdentity,
     signer: MirrorCosigner,
     ca_verifiers: Vec<SubtreeV1Verifier>,
     sealer: TicketSealer,
     pending: Option<Known>,
     known: Vec<Known>,
     published: Option<Vec<u8>>,
+    landmarks: Option<LandmarkDocument>,
+    landmarks_bytes: Vec<u8>,
     mirror_size: u64,
     last_mirror_ts_secs: u64,
     entries: Vec<Vec<u8>>,
     hashes: HashMap<u64, Hash>,
 }
 
-/// In-process handle. Clone shares the same directory and cosigner.
+/// In-process mirror handle. Clone shares the same directory, cosigner, and
+/// operational metrics.
 #[derive(Clone)]
 pub struct MirrorHandle {
     inner: Arc<Mutex<Mirror>>,
+    snapshot: Arc<RwLock<PublishedSnapshot>>,
+    dir: Arc<PathBuf>,
+    identity: Arc<MirrorIdentity>,
+    mirror_public: MlDsaPublicKey,
+    log_operator_key: Option<Arc<MlDsaPublicKey>>,
+    metrics: Arc<MirrorMetrics>,
 }
 
 impl MirrorHandle {
     /// Opens `dir`, creating it if needed, and loads or creates `ticket.key` at
     /// `ticket_key_path` (which must lie strictly outside `dir`).
     ///
-    /// `mirror_signer` is a role-bound ML-DSA-44 [`Signer`] for
-    /// [`MIRROR_COSIGNER_NAME`](crate::MIRROR_COSIGNER_NAME).
-    /// `ca_public_keys` is the non-empty set of active/retiring ML-DSA-44 CA
-    /// verifying keys trusted for `origin`.
+    /// `identity` provides the validated CA/mirror Trust Anchor IDs, cosigner
+    /// names, log origin, and public route prefixes. `mirror_signer` is a
+    /// role-bound ML-DSA-44 [`Signer`]. `ca_public_keys` is the non-empty set
+    /// of active/retiring ML-DSA-44 CA verifying keys trusted for `identity`.
+    /// `log_operator_key`, when provided, is the ML-DSA-87 public key
+    /// authenticating `POST /mtc/mirror/landmarks`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `origin` is invalid, `ca_public_keys` is empty,
-    /// any key has the wrong ML-DSA level or duplicates another configured SPKI,
-    /// `ticket_key_path` is inside `dir` or has invalid permissions, the
-    /// directory cannot be created, or an existing checkpoint does not match
-    /// its tiles or trusted keys.
+    /// Returns an error if `ca_public_keys` is empty, any key has the wrong
+    /// ML-DSA level or duplicates another configured SPKI, `ticket_key_path` is
+    /// inside `dir` or has invalid permissions, the directory cannot be created,
+    /// or persisted checkpoints/landmarks fail integrity checks.
     pub fn open(
         dir: &Path,
         ticket_key_path: &Path,
-        origin: &str,
+        identity: MirrorIdentity,
         mirror_signer: Arc<dyn Signer>,
         ca_public_keys: Vec<MlDsaPublicKey>,
+        log_operator_key: Option<MlDsaPublicKey>,
     ) -> Result<Self, MirrorError> {
+        let mirror = Mirror::open(
+            dir,
+            ticket_key_path,
+            identity.clone(),
+            mirror_signer,
+            ca_public_keys,
+            log_operator_key.as_ref(),
+        )?;
+        let snapshot = PublishedSnapshot {
+            checkpoint: mirror.published.clone(),
+            landmarks: mirror.landmarks_bytes.clone(),
+            gauges: mirror.gauge_snapshot(),
+        };
+        let abs_dir = mirror.dir.clone();
+        let mirror_public = mirror.signer.public_key().clone();
         Ok(Self {
-            inner: Arc::new(Mutex::new(Mirror::open(
-                dir,
-                ticket_key_path,
-                origin,
-                mirror_signer,
-                ca_public_keys,
-            )?)),
+            inner: Arc::new(Mutex::new(mirror)),
+            snapshot: Arc::new(RwLock::new(snapshot)),
+            dir: Arc::new(abs_dir),
+            identity: Arc::new(identity),
+            mirror_public,
+            log_operator_key: log_operator_key.map(Arc::new),
+            metrics: Arc::new(MirrorMetrics::new()),
         })
+    }
+
+    /// Returns the validated CA/mirror identity for this mirror.
+    #[must_use]
+    pub fn identity(&self) -> &MirrorIdentity {
+        &self.identity
     }
 
     /// Returns the mirror cosigner's ML-DSA-44 public key.
     #[must_use]
     pub fn mirror_public_key(&self) -> MlDsaPublicKey {
-        self.lock().signer.public_key().clone()
+        self.mirror_public.clone()
     }
 
+    /// Returns the operational Prometheus metrics registry.
+    #[must_use]
+    pub fn metrics(&self) -> &MirrorMetrics {
+        &self.metrics
+    }
+
+    /// Submission-only Axum router (`POST /mtc/mirror/*`).
+    ///
+    /// Mount ONLY on the restricted `--listen` address.
+    pub fn submission_router(&self) -> axum::Router {
+        crate::http::submission_router(self.clone())
+    }
+
+    /// Public read-only Axum router (`GET` checkpoint, landmarks, and tiles).
+    ///
+    /// Mount ONLY on `--public-listen`. Never exposes `POST /mtc/mirror/*`.
+    pub fn public_router(&self) -> axum::Router {
+        crate::http::public_router(self.clone())
+    }
+
+    /// Admin operational router (`GET /healthz`, `GET /readyz`, `GET /metrics`).
+    ///
+    /// Mount ONLY on the optional loopback `--admin-listen` address.
+    pub fn admin_router(&self) -> axum::Router {
+        crate::http::admin_router(self.clone())
+    }
+
+    /// Combined in-process router (submission + public) for embedded callers.
+    ///
+    /// The `activity-mtcd` daemon never uses this merged router; it mounts
+    /// [`Self::submission_router`] and [`Self::public_router`] on separate
+    /// listeners and runtimes.
     pub fn router(&self) -> axum::Router {
-        crate::http::router(self.clone())
+        self.submission_router().merge(self.public_router())
+    }
+
+    /// Returns a live gauge snapshot without locking the submission mutex.
+    #[must_use]
+    pub fn gauges(&self) -> MirrorGaugeSnapshot {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .gauges
+    }
+
+    /// Verifies that the mirror storage directory is accessible and returns the
+    /// current gauge snapshot for `/readyz`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the storage directory is no longer accessible.
+    pub fn health_check(&self) -> Result<MirrorGaugeSnapshot, MirrorError> {
+        let meta = fs::metadata(&*self.dir)?;
+        if !meta.is_dir() {
+            return Err(MirrorError::Corrupt("mirror directory missing"));
+        }
+        Ok(self.gauges())
     }
 
     pub(crate) fn add_checkpoint(&self, body: &[u8]) -> Result<AddCheckpoint, MirrorError> {
-        self.lock().add_checkpoint(body)
+        let mut mirror = self.lock();
+        let result = mirror.add_checkpoint(body);
+        self.refresh_snapshot(&mirror);
+        result
     }
 
     pub(crate) fn add_entries(&self, body: &[u8]) -> Result<AddEntries, MirrorError> {
         if body.len() > MAX_ENTRIES_BODY {
             return Ok(AddEntries::BadRequest);
         }
-        self.lock().add_entries(body)
+        let mut mirror = self.lock();
+        let result = mirror.add_entries(body);
+        self.refresh_snapshot(&mirror);
+        result
     }
 
     pub(crate) fn sign_subtree(&self, body: &[u8]) -> Result<SignSubtree, MirrorError> {
         self.lock().sign_subtree(body)
     }
 
+    pub(crate) fn update_landmarks(
+        &self,
+        cose_bytes: &[u8],
+    ) -> Result<UpdateLandmarks, MirrorError> {
+        let Some(log_op_key) = &self.log_operator_key else {
+            return Ok(UpdateLandmarks::Forbidden);
+        };
+        let payload =
+            match verify_landmarks_cose(cose_bytes, self.identity.log_origin(), log_op_key) {
+                Ok(bytes) => bytes,
+                Err(LandmarksCoseError::TooLarge) => return Ok(UpdateLandmarks::PayloadTooLarge),
+                Err(LandmarksCoseError::Malformed(_)) => return Ok(UpdateLandmarks::BadRequest),
+                Err(LandmarksCoseError::Unauthorized(_)) => return Ok(UpdateLandmarks::Forbidden),
+            };
+        let now_secs = now_millis()? / 1000;
+        let doc = match LandmarkDocument::parse(&payload, now_secs) {
+            Ok(doc) => doc,
+            Err(_) => return Ok(UpdateLandmarks::BadRequest),
+        };
+
+        let mut mirror = self.lock();
+        match LandmarkDocument::check_transition(
+            mirror.landmarks.as_ref(),
+            &doc,
+            mirror.mirror_size,
+        ) {
+            Ok(()) => {}
+            Err(LandmarksTransitionError::Rollback) => return Ok(UpdateLandmarks::Rollback),
+            Err(LandmarksTransitionError::AheadOfCommittedTree) => {
+                return Ok(UpdateLandmarks::AheadOfCommittedTree);
+            }
+            Err(LandmarksTransitionError::Equivocation) => {
+                return Ok(UpdateLandmarks::Equivocation);
+            }
+        }
+        write_durably(&mirror.dir.join("landmarks.txt"), &payload)?;
+        mirror.landmarks = Some(doc);
+        mirror.landmarks_bytes = payload;
+        self.refresh_snapshot(&mirror);
+        Ok(UpdateLandmarks::Stored)
+    }
+
     pub(crate) fn published(&self, origin_hash: Option<&str>) -> Option<Vec<u8>> {
-        let mirror = self.lock();
-        if origin_hash.is_some_and(|hash| hash != mirror.origin_hash) {
+        if origin_hash.is_some_and(|hash| hash != self.identity.origin_hash()) {
             return None;
         }
-        mirror.published.clone()
+        self.snapshot
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .checkpoint
+            .clone()
+    }
+
+    pub(crate) fn landmarks_bytes(&self) -> Vec<u8> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .landmarks
+            .clone()
     }
 
     pub(crate) fn tile(&self, origin_hash: Option<&str>, path: &str) -> Option<Vec<u8>> {
-        let mirror = self.lock();
-        if origin_hash.is_some_and(|hash| hash != mirror.origin_hash) {
+        if origin_hash.is_some_and(|hash| hash != self.identity.origin_hash()) {
             return None;
         }
-        mirror.read_tile(path)
+        if path.contains("..") || Tile::from_path(path, false, PathElem::Entries).is_err() {
+            return None;
+        }
+        read_regular_nofollow(&self.dir.join(path), MAX_ENTRIES_BODY as u64).ok()
+    }
+
+    fn refresh_snapshot(&self, mirror: &Mirror) {
+        let mut snap = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        snap.checkpoint = mirror.published.clone();
+        snap.landmarks = mirror.landmarks_bytes.clone();
+        snap.gauges = mirror.gauge_snapshot();
     }
 
     fn lock(&self) -> MutexGuard<'_, Mirror> {
@@ -290,13 +474,11 @@ impl Mirror {
     fn open(
         dir: &Path,
         ticket_key_path: &Path,
-        origin: &str,
+        identity: MirrorIdentity,
         mirror_signer: Arc<dyn Signer>,
         ca_public_keys: Vec<MlDsaPublicKey>,
+        log_operator_key: Option<&MlDsaPublicKey>,
     ) -> Result<Self, MirrorError> {
-        if !valid_origin(origin) {
-            return Err(MirrorError::Origin);
-        }
         if ca_public_keys.is_empty() {
             return Err(MirrorError::NoCaKeys);
         }
@@ -307,22 +489,34 @@ impl Mirror {
                 )));
             }
         }
+        if let Some(log_op) = log_operator_key
+            && log_op.level() != MlDsaLevel::L87
+        {
+            return Err(MirrorError::Key(KeyError::Encoding(
+                "log-operator public key must be ML-DSA-87",
+            )));
+        }
 
-        let mirror_name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned())?;
-        let ca_name = KeyName::new(CA_COSIGNER_NAME.to_owned())?;
+        let mirror_name = KeyName::new(identity.mirror_cosigner_name().to_owned())?;
+        let ca_name = KeyName::new(identity.ca_cosigner_name().to_owned())?;
         let signer = MirrorCosigner::new(mirror_name, mirror_signer)?;
 
-        // Enforce pairwise SPKI distinctness across mirror cosigner and all CA keys.
+        // Enforce pairwise SPKI distinctness across mirror cosigner, all CA
+        // verifying keys, and optional log-operator SPKI.
         let mirror_spki = signer.public_key().spki_der();
         let ca_spkis: Vec<(String, Vec<u8>)> = ca_public_keys
             .iter()
             .enumerate()
             .map(|(i, k)| (format!("ca-cosigner[{i}]"), k.spki_der()))
             .collect();
-        let mut checks: Vec<(&str, &[u8])> = Vec::with_capacity(1 + ca_spkis.len());
+        let log_op_spki = log_operator_key.map(MlDsaPublicKey::spki_der);
+        let mut checks: Vec<(&str, &[u8])> = Vec::with_capacity(2 + ca_spkis.len());
         checks.push(("mirror-cosigner", mirror_spki.as_slice()));
         for (label, spki) in &ca_spkis {
             checks.push((label.as_str(), spki.as_slice()));
+        }
+        if let Some(spki) = &log_op_spki {
+            checks.push(("log-operator", spki.as_slice()));
         }
         require_distinct_spkis(checks)?;
 
@@ -344,28 +538,37 @@ impl Mirror {
 
         let mut mirror = Self {
             dir,
-            origin_hash: origin_hash(origin),
-            origin: origin.to_owned(),
+            identity,
             signer,
             ca_verifiers,
             sealer,
             pending: None,
             known: Vec::new(),
             published: None,
+            landmarks: None,
+            landmarks_bytes: EMPTY_LANDMARKS.as_bytes().to_vec(),
             mirror_size: 0,
             last_mirror_ts_secs: 0,
             entries: Vec::new(),
             hashes: HashMap::new(),
         };
-        write_durably(
-            &mirror.dir.join("landmarks.txt"),
-            EMPTY_LANDMARKS.as_bytes(),
-        )?;
         if read_frontier(&mirror.dir)? == 0 && !mirror.dir.join("next-entry").try_exists()? {
             write_frontier(&mirror.dir, 0)?;
         }
         mirror.reload()?;
         Ok(mirror)
+    }
+
+    fn gauge_snapshot(&self) -> MirrorGaugeSnapshot {
+        MirrorGaugeSnapshot {
+            committed_tree_size: self.mirror_size,
+            pending_tree_size: self
+                .pending
+                .as_ref()
+                .map_or(self.mirror_size, |pending| pending.size),
+            stored_entries: u64::try_from(self.entries.len()).unwrap_or(u64::MAX),
+            latest_landmark: self.landmarks.as_ref().map_or(0, |doc| doc.latest_landmark),
+        }
     }
 
     fn reload(&mut self) -> Result<(), MirrorError> {
@@ -379,6 +582,15 @@ impl Mirror {
             self.install_pending(&bytes)?;
         } else if let Some(known) = self.known.iter().find(|item| item.size == self.mirror_size) {
             self.pending = Some(known.clone());
+        }
+        if let Some(bytes) = read_if_present(&self.dir.join("landmarks.txt"))? {
+            let doc = LandmarkDocument::parse_persisted(&bytes)
+                .map_err(|_| MirrorError::Corrupt("landmarks"))?;
+            if doc.latest_tree_size() > self.mirror_size {
+                return Err(MirrorError::Corrupt("landmarks ahead of checkpoint"));
+            }
+            self.landmarks = Some(doc);
+            self.landmarks_bytes = bytes;
         }
         Ok(())
     }
@@ -398,7 +610,7 @@ impl Mirror {
             Err(_) => return Ok(AddCheckpoint::BadRequest),
         };
         let (old_size, proof, checkpoint, text) = validated.into_parts();
-        if text.origin() != self.origin {
+        if text.origin() != self.identity.log_origin() {
             return Ok(AddCheckpoint::UnknownOrigin);
         }
         let Ok((verified_ca_sigs, _)) = checkpoint.verify(&self.ca_list()) else {
@@ -436,7 +648,7 @@ impl Mirror {
             Ok(header) => header,
             Err(_) => return Ok(AddEntries::BadRequest),
         };
-        if header.log_origin != self.origin {
+        if header.log_origin != self.identity.log_origin() {
             return Ok(AddEntries::UnknownOrigin);
         }
         let Some(pending) = self.pending.clone() else {
@@ -467,7 +679,8 @@ impl Mirror {
                 &pending.note,
             )));
         }
-        match self.ingest(&mut cursor, &header, &target)? {
+        let body_len = u64_len(body.len())?;
+        match self.ingest(&mut cursor, &header, &target, body_len)? {
             Ingest::BadRequest => Ok(AddEntries::BadRequest),
             Ingest::Rejected { saved } => {
                 if saved {
@@ -489,28 +702,45 @@ impl Mirror {
     }
 
     fn sign_subtree(&mut self, body: &[u8]) -> Result<SignSubtree, MirrorError> {
-        let validated = match validate_sign_subtree_request(body) {
-            Ok(validated) => validated,
+        let request = match parse_sign_subtree_request(body) {
+            Ok(request) => request,
             Err(_) => return Ok(SignSubtree::BadRequest),
         };
-        if validated.checkpoint_text().origin() != self.origin {
+        if request.checkpoint.signatures().len() > MAX_CHECKPOINT_SIGNATURES {
+            return Ok(SignSubtree::BadRequest);
+        }
+        let Ok(text) = CheckpointText::from_bytes(request.checkpoint.text()) else {
+            return Ok(SignSubtree::BadRequest);
+        };
+        if text.origin() != self.identity.log_origin() {
             return Ok(SignSubtree::UnknownOrigin);
         }
-        // The single signature selects the key. A CA signature is not this key.
-        if verify_trusted_checkpoint_signature(validated.checkpoint(), &self.mirror_list()).is_err()
-        {
+        if request.subtree_end > text.size() {
+            return Ok(SignSubtree::BadRequest);
+        }
+        let Ok(subtree) = Subtree::new(request.subtree_start, request.subtree_end) else {
+            return Ok(SignSubtree::BadRequest);
+        };
+        // Accept any checkpoint carrying a valid mirror signature (mirror-only
+        // or CA + mirror); reject CA-only, unsigned, or forged notes with 403.
+        if verify_trusted_checkpoint_signature(&request.checkpoint, &self.mirror_list()).is_err() {
             return Ok(SignSubtree::Forbidden);
         }
-        if let Err(error) = validate_sign_subtree_proof(&validated) {
-            return Ok(match error {
-                SignSubtreeValidationError::ConsistencyProofFailed => SignSubtree::Unprocessable,
-                _ => SignSubtree::BadRequest,
-            });
+        if verify_subtree_consistency_proof(
+            &request.consistency_proof,
+            text.size(),
+            *text.hash(),
+            &subtree,
+            request.subtree_hash,
+        )
+        .is_err()
+        {
+            return Ok(SignSubtree::Unprocessable);
         }
         let signature = self.signer.sign_subtree(
-            self.origin.as_str(),
-            validated.subtree(),
-            validated.subtree_hash(),
+            self.identity.log_origin(),
+            &subtree,
+            &request.subtree_hash,
         )?;
         Ok(SignSubtree::Signed(serialize_sign_subtree_response(
             signature.signature(),
@@ -519,25 +749,36 @@ impl Mirror {
 
     fn ingest(
         &mut self,
-        reader: &mut dyn Read,
+        reader: &mut Cursor<&[u8]>,
         header: &AddEntriesRequestHeader,
         target: &Known,
+        body_len: u64,
     ) -> Result<Ingest, MirrorError> {
-        let mut saved = false;
+        let mut parsed = Vec::new();
         let mut saw_range = false;
+        let mut completed_ranges = true;
         for (start, end) in package_ranges_of(header.upload_start, header.upload_end) {
             saw_range = true;
             let count = end - start;
-            let package = match EntryPackage::read_from(&mut *reader, count) {
-                Ok(package) => package,
+            match EntryPackage::read_from(&mut *reader, count) {
+                Ok(package) => parsed.push((start, end, package)),
                 Err(_) => {
-                    return Ok(if saved {
-                        Ingest::NeedMore
-                    } else {
-                        Ingest::BadRequest
-                    });
+                    completed_ranges = false;
+                    break;
                 }
-            };
+            }
+        }
+        if !saw_range && header.upload_start != header.upload_end {
+            return Ok(Ingest::BadRequest);
+        }
+        if completed_ranges && reader.position() != body_len {
+            return Ok(Ingest::BadRequest);
+        }
+        if !completed_ranges && parsed.is_empty() {
+            return Ok(Ingest::BadRequest);
+        }
+        let mut saved = false;
+        for (start, end, package) in parsed {
             if tree::verify_package(
                 &self.entries,
                 start,
@@ -553,10 +794,10 @@ impl Mirror {
             self.append_package(start, &package)?;
             saved = true;
         }
-        if saw_range || header.upload_start == header.upload_end {
+        if completed_ranges {
             Ok(Ingest::Complete)
         } else {
-            Ok(Ingest::BadRequest)
+            Ok(Ingest::NeedMore)
         }
     }
 
@@ -655,7 +896,7 @@ impl Mirror {
             .max()
             .unwrap_or(0);
         let text = CheckpointText::from_bytes(note.text())?;
-        if text.origin() != self.origin {
+        if text.origin() != self.identity.log_origin() {
             return Err(MirrorError::Corrupt("checkpoint origin"));
         }
         if text.size() > self.entry_count()? {
@@ -704,7 +945,7 @@ impl Mirror {
     fn known_from_ca_note(&self, bytes: &[u8], file: &'static str) -> Result<Known, MirrorError> {
         let note = Note::from_bytes(bytes)?;
         let text = CheckpointText::from_bytes(note.text())?;
-        if text.origin() != self.origin {
+        if text.origin() != self.identity.log_origin() {
             return Err(MirrorError::Corrupt("pending origin"));
         }
         let (verified_ca_sigs, _) = note.verify(&self.ca_list()).map_err(|err| match err {
@@ -733,7 +974,10 @@ impl Mirror {
         if let Some(known) = self.known.iter().find(|item| item.size == upload_end) {
             return Some(known.clone());
         }
-        let bytes = self.sealer.open(ticket, self.origin.as_bytes()).ok()?;
+        let bytes = self
+            .sealer
+            .open(ticket, self.identity.log_origin().as_bytes())
+            .ok()?;
         let known = self.known_from_ca_note(&bytes, "ticket").ok()?;
         (known.size == upload_end && known.size >= self.mirror_size).then_some(known)
     }
@@ -780,15 +1024,10 @@ impl Mirror {
         }
     }
 
-    fn read_tile(&self, path: &str) -> Option<Vec<u8>> {
-        if path.contains("..") || Tile::from_path(path, false, PathElem::Entries).is_err() {
-            return None;
-        }
-        fs::read(self.dir.join(path)).ok()
-    }
-
     fn mirror_info(&self, tree_size: u64, next_entry: u64, note: &[u8]) -> Vec<u8> {
-        let ticket = self.sealer.seal(note, self.origin.as_bytes());
+        let ticket = self
+            .sealer
+            .seal(note, self.identity.log_origin().as_bytes());
         MirrorInfo {
             tree_size,
             next_entry,
@@ -895,8 +1134,4 @@ fn now_millis() -> Result<u64, MirrorError> {
         .map_err(|_| MirrorError::Clock)?
         .as_millis();
     u64::try_from(millis).map_err(|_| MirrorError::Clock)
-}
-
-fn valid_origin(origin: &str) -> bool {
-    (1..=255).contains(&origin.len()) && origin.bytes().all(|byte| byte >= 0x20 && byte != b'+')
 }

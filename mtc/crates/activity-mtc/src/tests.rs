@@ -1,9 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::config::{ConfigError, MirrorFileConfig};
+use crate::identity::{IdentityError, MirrorIdentity, TrustAnchorId};
 use crate::keys::{
     KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey, SubtreeV1Verifier, write_private_file,
 };
+use crate::landmarks::{
+    COSE_SIGN1_MEDIA_TYPE, LandmarkDocument, MAX_LANDMARKS_COSE_BYTES, sign_landmarks_cose,
+    verify_landmarks_cose,
+};
+use crate::metrics::PROMETHEUS_CONTENT_TYPE;
+use crate::pqtls::pq_provider;
 use crate::signer::{
     CommandKmsUnwrapper, EnvelopeSealedSigner, FileKekUnwrapper, KmsEnvelopeConfig,
     MAX_PBKDF2_ITERATIONS, MIN_PBKDF2_ITERATIONS, MockPkcs11Session, Pkcs11Signer, Signer,
@@ -12,9 +19,7 @@ use crate::signer::{
     write_envelope_file,
 };
 use crate::tree::{self, MapReader};
-use crate::{
-    CA_COSIGNER_NAME, LOG_ORIGIN, MIRROR_COSIGNER_NAME, MirrorError, MirrorHandle, origin_hash,
-};
+use crate::{EMPTY_LANDMARKS, MirrorError, MirrorHandle, origin_hash};
 use aws_lc_rs::signature::{ML_DSA_44, UnparsedPublicKey};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
@@ -46,13 +51,18 @@ const TREE: u64 = 257;
 const CA_TIMESTAMP_SECS: u64 = 1_700_000_000;
 const CA_TIMESTAMP_MILLIS: u64 = CA_TIMESTAMP_SECS * 1000;
 
+fn default_identity() -> MirrorIdentity {
+    MirrorIdentity::documentation_default()
+}
+
 /// Signs a `subtree/v1` checkpoint note using `aws-lc-rs` (`arkavo-ca` signing path).
-fn sign_ca_checkpoint(
+fn sign_ca_checkpoint_for(
+    identity: &MirrorIdentity,
     ca_key: &MlDsaKey,
     timestamp_secs: u64,
     text: &CheckpointText,
 ) -> NoteSignature {
-    let name = KeyName::new(CA_COSIGNER_NAME.to_owned()).unwrap();
+    let name = KeyName::new(identity.ca_cosigner_name().to_owned()).unwrap();
     let msg = build_cosigned_message(
         &name,
         timestamp_secs,
@@ -70,7 +80,16 @@ fn sign_ca_checkpoint(
     NoteSignature::new(name, key_id, checkpoint_cosignature(timestamp_secs, &raw))
 }
 
+fn sign_ca_checkpoint(
+    ca_key: &MlDsaKey,
+    timestamp_secs: u64,
+    text: &CheckpointText,
+) -> NoteSignature {
+    sign_ca_checkpoint_for(&default_identity(), ca_key, timestamp_secs, text)
+}
+
 struct TestKeys {
+    identity: MirrorIdentity,
     ca_key: MlDsaKey,
     ca_verifier: SubtreeV1Verifier,
     mirror_signer: Arc<dyn Signer>,
@@ -79,12 +98,12 @@ struct TestKeys {
     mirror_azul_verifier: SubtreeV1NoteVerifier,
 }
 
-fn test_keys() -> TestKeys {
+fn test_keys_for(identity: MirrorIdentity) -> TestKeys {
     let ca_key = MlDsaKey::from_seed(MlDsaLevel::L44, &[1u8; 32]).unwrap();
     let mirror_key = MlDsaKey::from_seed(MlDsaLevel::L44, &[2u8; 32]).unwrap();
     let mirror_public = mirror_key.public_key().clone();
-    let ca_name = KeyName::new(CA_COSIGNER_NAME.to_owned()).unwrap();
-    let mirror_name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap();
+    let ca_name = KeyName::new(identity.ca_cosigner_name().to_owned()).unwrap();
+    let mirror_name = KeyName::new(identity.mirror_cosigner_name().to_owned()).unwrap();
 
     let encoded_mirror_vk = EncodedVerifyingKey::<MlDsa44>::try_from(mirror_public.raw()).unwrap();
     let mirror_azul_verifier = SubtreeV1NoteVerifier::new(
@@ -96,6 +115,7 @@ fn test_keys() -> TestKeys {
         Arc::new(SoftwareSigner::from_key(SignerRole::MirrorCosigner, mirror_key).unwrap());
 
     TestKeys {
+        identity,
         ca_verifier: SubtreeV1Verifier::new(ca_name, ca_key.public_key().clone()).unwrap(),
         ca_key,
         mirror_signer,
@@ -103,6 +123,10 @@ fn test_keys() -> TestKeys {
         mirror_public,
         mirror_azul_verifier,
     }
+}
+
+fn test_keys() -> TestKeys {
+    test_keys_for(default_identity())
 }
 
 fn build_log(size: u64) -> (Vec<Vec<u8>>, Hash, HashMap<u64, Hash>) {
@@ -149,10 +173,16 @@ fn package_for(
     }
 }
 
-fn upload_for(start: u64, end: u64, ticket: &[u8], packages: &[EntryPackage]) -> Vec<u8> {
+fn upload_for_origin(
+    origin: &str,
+    start: u64,
+    end: u64,
+    ticket: &[u8],
+    packages: &[EntryPackage],
+) -> Vec<u8> {
     let mut body = Vec::new();
     AddEntriesRequestHeader {
-        log_origin: LOG_ORIGIN.to_owned(),
+        log_origin: origin.to_owned(),
         upload_start: start,
         upload_end: end,
         ticket: ticket.to_vec(),
@@ -163,6 +193,16 @@ fn upload_for(start: u64, end: u64, ticket: &[u8], packages: &[EntryPackage]) ->
         package.write_to(&mut body).unwrap();
     }
     body
+}
+
+fn upload_for(start: u64, end: u64, ticket: &[u8], packages: &[EntryPackage]) -> Vec<u8> {
+    upload_for_origin(
+        default_identity().log_origin(),
+        start,
+        end,
+        ticket,
+        packages,
+    )
 }
 
 async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
@@ -206,8 +246,10 @@ fn contains_filename_recursive(dir: &Path, target: &str) -> bool {
     false
 }
 
-async fn push_tree_with_ca(
+#[allow(clippy::too_many_arguments)]
+async fn push_tree_with_identity(
     app: &axum::Router,
+    identity: &MirrorIdentity,
     ca_key: &MlDsaKey,
     entries: &[Vec<u8>],
     hashes: &HashMap<u64, Hash>,
@@ -217,8 +259,8 @@ async fn push_tree_with_ca(
 ) -> (Note, Vec<NoteSignature>) {
     let reader = MapReader { hashes };
     let root = tree_hash(new_size, &reader).unwrap();
-    let text = CheckpointText::new(LOG_ORIGIN, new_size, root, &[]).unwrap();
-    let ca_sig = sign_ca_checkpoint(ca_key, timestamp_secs, &text);
+    let text = CheckpointText::new(identity.log_origin(), new_size, root, &[]).unwrap();
+    let ca_sig = sign_ca_checkpoint_for(identity, ca_key, timestamp_secs, &text);
     let ca_note = Note::new(&text.to_bytes(), std::slice::from_ref(&ca_sig)).unwrap();
     let proof = if old_size == 0 || old_size == new_size {
         Vec::new()
@@ -245,7 +287,7 @@ async fn push_tree_with_ca(
         post(
             "/mtc/mirror/add-entries",
             Some("application/octet-stream"),
-            upload_for(old_size, new_size, &[], &packages),
+            upload_for_origin(identity.log_origin(), old_size, new_size, &[], &packages),
         ),
     )
     .await;
@@ -255,13 +297,36 @@ async fn push_tree_with_ca(
     (ca_note, mirror_sigs)
 }
 
+async fn push_tree_with_ca(
+    app: &axum::Router,
+    ca_key: &MlDsaKey,
+    entries: &[Vec<u8>],
+    hashes: &HashMap<u64, Hash>,
+    old_size: u64,
+    new_size: u64,
+    timestamp_secs: u64,
+) -> (Note, Vec<NoteSignature>) {
+    push_tree_with_identity(
+        app,
+        &default_identity(),
+        ca_key,
+        entries,
+        hashes,
+        old_size,
+        new_size,
+        timestamp_secs,
+    )
+    .await
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     let keys = test_keys();
+    let origin = keys.identity.log_origin();
     let (entries, root, hashes) = build_log(TREE);
     let reader = MapReader { hashes: &hashes };
-    let text = CheckpointText::new(LOG_ORIGIN, TREE, root, &[]).unwrap();
+    let text = CheckpointText::new(origin, TREE, root, &[]).unwrap();
     let ca_signature = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS, &text);
     let ca_note = Note::new(&text.to_bytes(), std::slice::from_ref(&ca_signature)).unwrap();
     let ranges: Vec<_> = package_ranges(0, TREE).collect();
@@ -278,28 +343,30 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     let handle = MirrorHandle::open(
         &public_dir,
         &ticket_key_path,
-        LOG_ORIGIN,
+        keys.identity.clone(),
         Arc::clone(&keys.mirror_signer),
         vec![keys.ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app = handle.router();
-    let hash = origin_hash(LOG_ORIGIN);
+    let submit = handle.submission_router();
+    let public_app = handle.public_router();
+    let hash = origin_hash(origin);
     let checkpoint = format!("/mtc/{hash}/checkpoint");
 
     let add_checkpoint = serialize_add_checkpoint_request(0, &[], &ca_note).unwrap();
     let (status, _, body) = send(
-        &app,
+        &submit,
         post("/mtc/mirror/add-checkpoint", None, add_checkpoint),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
-    let (status, _, _) = send(&app, get(&checkpoint)).await;
+    let (status, _, _) = send(&public_app, get(&checkpoint)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, headers, body) = send(
-        &app,
+        &submit,
         post(
             "/mtc/mirror/add-entries",
             Some("application/octet-stream"),
@@ -319,7 +386,7 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     assert_eq!(info.next_entry, ranges[0].1);
 
     let (status, _, body) = send(
-        &app,
+        &submit,
         post(
             "/mtc/mirror/add-entries",
             Some("application/octet-stream"),
@@ -330,8 +397,16 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     assert_eq!(status, StatusCode::OK);
     let mirror_sigs = parse_add_checkpoint_response(&body).unwrap();
     assert_eq!(mirror_sigs.len(), 1);
-    assert_eq!(mirror_sigs[0].name().as_str(), MIRROR_COSIGNER_NAME);
+    assert_eq!(
+        mirror_sigs[0].name().as_str(),
+        keys.identity.mirror_cosigner_name()
+    );
     let mirror_note = Note::new(ca_note.text(), &mirror_sigs).unwrap();
+    let dual_note = Note::new(
+        ca_note.text(),
+        &[ca_signature.clone(), mirror_sigs[0].clone()],
+    )
+    .unwrap();
 
     // Verify mirror checkpoint signature via both aws-lc-rs and azul/ml-dsa verifiers.
     mirror_note
@@ -352,39 +427,63 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
 
     let whole = Subtree::new(0, TREE).unwrap();
     let proof = subtree_consistency_proof(TREE, &whole, &reader).unwrap();
+
+    // CA-only, unsigned, and forged mirror notes are refused with 403.
     let ca_subtree = serialize_sign_subtree_request(0, TREE, &root, &proof, &ca_note).unwrap();
-    let (status, _, _) = send(&app, post("/mtc/mirror/sign-subtree", None, ca_subtree)).await;
+    let (status, _, _) = send(&submit, post("/mtc/mirror/sign-subtree", None, ca_subtree)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let mirror_subtree =
-        serialize_sign_subtree_request(0, TREE, &root, &proof, &mirror_note).unwrap();
-    let (status, _, body) =
-        send(&app, post("/mtc/mirror/sign-subtree", None, mirror_subtree)).await;
-    assert_eq!(status, StatusCode::OK);
-    let subtree_sig = parse_sign_subtree_response(&body).unwrap();
+    let unsigned_note = Note::new(ca_note.text(), &[]).unwrap();
+    let unsigned_req =
+        serialize_sign_subtree_request(0, TREE, &root, &proof, &unsigned_note).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/sign-subtree", None, unsigned_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Verify subtree signature via aws-lc-rs verifier, azul verifier, AND mtc-rustls raw verification path.
-    assert!(
-        keys.mirror_verifier
-            .verify_subtree(LOG_ORIGIN, &whole, &root, &subtree_sig)
+    let mut forged_blob = mirror_sigs[0].signature().to_vec();
+    forged_blob[30] ^= 1;
+    let forged_sig = NoteSignature::new(
+        mirror_sigs[0].name().clone(),
+        mirror_sigs[0].id(),
+        forged_blob,
     );
-    assert!(
-        keys.mirror_azul_verifier
-            .verify_subtree(LOG_ORIGIN, &whole, &root, &subtree_sig)
-    );
-    let mtc_rustls_msg = build_cosigned_message(
-        &KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap(),
-        0,
-        LOG_ORIGIN,
-        whole.lo(),
-        whole.hi(),
-        &root,
-    );
-    UnparsedPublicKey::new(&ML_DSA_44, keys.mirror_public.raw())
-        .verify(&mtc_rustls_msg, &subtree_sig)
-        .expect("mtc-rustls aws-lc-rs ML-DSA-44 verification must succeed");
+    let forged_note = Note::new(ca_note.text(), &[forged_sig]).unwrap();
+    let forged_req = serialize_sign_subtree_request(0, TREE, &root, &proof, &forged_note).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/sign-subtree", None, forged_req)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let (status, headers, published) = send(&app, get(&checkpoint)).await;
+    // Both mirror-only AND CA + mirror notes return 200 with a valid ML-DSA-44 subtree signature.
+    for ref_note in [&mirror_note, &dual_note] {
+        let req = serialize_sign_subtree_request(0, TREE, &root, &proof, ref_note).unwrap();
+        let (status, _, body) = send(&submit, post("/mtc/mirror/sign-subtree", None, req)).await;
+        assert_eq!(status, StatusCode::OK);
+        let subtree_sig = parse_sign_subtree_response(&body).unwrap();
+
+        assert!(
+            keys.mirror_verifier
+                .verify_subtree(origin, &whole, &root, &subtree_sig)
+        );
+        assert!(
+            keys.mirror_azul_verifier
+                .verify_subtree(origin, &whole, &root, &subtree_sig)
+        );
+        let mtc_rustls_msg = build_cosigned_message(
+            &KeyName::new(keys.identity.mirror_cosigner_name().to_owned()).unwrap(),
+            0,
+            origin,
+            whole.lo(),
+            whole.hi(),
+            &root,
+        );
+        UnparsedPublicKey::new(&ML_DSA_44, keys.mirror_public.raw())
+            .verify(&mtc_rustls_msg, &subtree_sig)
+            .expect("mtc-rustls aws-lc-rs ML-DSA-44 verification must succeed");
+    }
+
+    let (status, headers, published) = send(&public_app, get(&checkpoint)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers
@@ -392,7 +491,8 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
             .and_then(|value| value.to_str().ok()),
         Some("text/plain; charset=utf-8")
     );
-    let (ca_status, _, ca_published) = send(&app, get("/mtc/ca/32473.1001/1/checkpoint")).await;
+    let (ca_status, _, ca_published) =
+        send(&public_app, get(&keys.identity.ca_checkpoint_path())).await;
     assert_eq!(ca_status, StatusCode::OK);
     assert_eq!(published, ca_published);
     let public = Note::from_bytes(&published).unwrap();
@@ -403,21 +503,21 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     public.verify(&ca_list).unwrap();
     public.verify(&mirror_list).unwrap();
 
-    let (status, _, landmarks) = send(&app, get("/mtc/ca/32473.1001/1/landmarks")).await;
+    let (status, _, landmarks) = send(&public_app, get(&keys.identity.ca_landmarks_path())).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(landmarks.as_ref(), b"0\n0 0\n");
+    assert_eq!(landmarks.as_ref(), EMPTY_LANDMARKS.as_bytes());
 
     let full = TlogTile::new(0, 0, TlogTile::FULL_WIDTH, None).path();
     let partial = TlogTile::new(0, 1, 1, None).path();
     let bundle = TlogTile::new(0, 0, TlogTile::FULL_WIDTH, Some(PathElem::Entries)).path();
-    for prefix in [format!("/mtc/{hash}"), "/mtc/ca/32473.1001/1".to_owned()] {
-        let (status, _, tile) = send(&app, get(&format!("{prefix}/{full}"))).await;
+    for prefix in [format!("/mtc/{hash}"), keys.identity.ca_log_prefix()] {
+        let (status, _, tile) = send(&public_app, get(&format!("{prefix}/{full}"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(tile.len(), 256 * 32);
-        let (status, _, tile) = send(&app, get(&format!("{prefix}/{partial}"))).await;
+        let (status, _, tile) = send(&public_app, get(&format!("{prefix}/{partial}"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(tile.len(), 32);
-        let (status, _, tile) = send(&app, get(&format!("{prefix}/{bundle}"))).await;
+        let (status, _, tile) = send(&public_app, get(&format!("{prefix}/{bundle}"))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!tile.is_empty());
     }
@@ -429,12 +529,13 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     let reopened = MirrorHandle::open(
         &public_dir,
         &ticket_key_path,
-        LOG_ORIGIN,
+        keys.identity.clone(),
         Arc::clone(&keys.mirror_signer),
         vec![keys.ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let (status, _, again) = send(&reopened.router(), get(&checkpoint)).await;
+    let (status, _, again) = send(&reopened.public_router(), get(&checkpoint)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again, published);
 }
@@ -464,9 +565,10 @@ fn post_encoded(
 #[tokio::test]
 async fn add_entries_accepts_gzip_and_advertises_accept_encoding() {
     let keys = test_keys();
+    let origin = keys.identity.log_origin();
     let (entries, root, hashes) = build_log(TREE);
     let reader = MapReader { hashes: &hashes };
-    let text = CheckpointText::new(LOG_ORIGIN, TREE, root, &[]).unwrap();
+    let text = CheckpointText::new(origin, TREE, root, &[]).unwrap();
     let ca_signature = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS, &text);
     let ca_note = Note::new(&text.to_bytes(), std::slice::from_ref(&ca_signature)).unwrap();
     let ranges: Vec<_> = package_ranges(0, TREE).collect();
@@ -479,12 +581,13 @@ async fn add_entries_accepts_gzip_and_advertises_accept_encoding() {
     let handle = MirrorHandle::open(
         &root_dir.path().join("public"),
         &root_dir.path().join("private/ticket.key"),
-        LOG_ORIGIN,
+        keys.identity.clone(),
         keys.mirror_signer,
         vec![keys.ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app = handle.router();
+    let app = handle.submission_router();
 
     let add_checkpoint = serialize_add_checkpoint_request(0, &[], &ca_note).unwrap();
     let (status, _, _) = send(
@@ -551,12 +654,13 @@ async fn add_entries_rejects_bad_gzip_unsupported_encodings_and_decompression_bo
     let handle = MirrorHandle::open(
         &root_dir.path().join("public"),
         &root_dir.path().join("private/ticket.key"),
-        LOG_ORIGIN,
+        keys.identity.clone(),
         keys.mirror_signer,
         vec![keys.ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app = handle.router();
+    let app = handle.submission_router();
 
     for encoding in ["br", "gzip, gzip", ""] {
         let (status, headers, _) = send(
@@ -664,10 +768,11 @@ fn aws_lc_rs_seed_and_pkcs8_interoperate_with_ml_dsa_arkavo_ca_and_mtc_rustls() 
     let handle: &dyn Signer = &signer;
     assert_eq!(handle.role(), SignerRole::MirrorCosigner);
 
-    let mirror_name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap();
+    let identity = default_identity();
+    let mirror_name = KeyName::new(identity.mirror_cosigner_name().to_owned()).unwrap();
     let subtree = Subtree::new(0, 16).unwrap();
     let hash = Hash([0xAB; 32]);
-    let msg = build_cosigned_message(&mirror_name, 0, LOG_ORIGIN, 0, 16, &hash);
+    let msg = build_cosigned_message(&mirror_name, 0, identity.log_origin(), 0, 16, &hash);
     let sig = handle.sign(&msg).unwrap();
     assert_eq!(sig.len(), MlDsaLevel::L44.signature_len());
 
@@ -679,7 +784,7 @@ fn aws_lc_rs_seed_and_pkcs8_interoperate_with_ml_dsa_arkavo_ca_and_mtc_rustls() 
         .unwrap();
     // 3. azul `tlog_cosignature::SubtreeV1NoteVerifier` path (`ml-dsa`).
     let azul_verifier = SubtreeV1NoteVerifier::new(mirror_name, rustcrypto_key.verifying_key());
-    assert!(azul_verifier.verify_subtree(LOG_ORIGIN, &subtree, &hash, &sig));
+    assert!(azul_verifier.verify_subtree(identity.log_origin(), &subtree, &hash, &sig));
 
     // Wrong ML-DSA parameter set is refused for MirrorCosigner.
     let l87_path = dir.path().join("l87.pem");
@@ -757,6 +862,7 @@ async fn pkcs11_mock_signer_full_mirror_handshake_and_fail_closed() {
     fault_session.set_corrupt_sig(false);
 
     // Full mirror handshake backed by Pkcs11Signer.
+    let identity = default_identity();
     let ca_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let (entries, root, hashes) = build_log(16);
     let reader = MapReader { hashes: &hashes };
@@ -764,12 +870,13 @@ async fn pkcs11_mock_signer_full_mirror_handshake_and_fail_closed() {
     let handle = MirrorHandle::open(
         &root_dir.path().join("public"),
         &root_dir.path().join("private/ticket.key"),
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&pkcs11_signer) as Arc<dyn Signer>,
         vec![ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app = handle.router();
+    let app = handle.submission_router();
 
     let (ca_note, mirror_sigs) =
         push_tree_with_ca(&app, &ca_key, &entries, &hashes, 0, 16, CA_TIMESTAMP_SECS).await;
@@ -783,9 +890,9 @@ async fn pkcs11_mock_signer_full_mirror_handshake_and_fail_closed() {
     assert_eq!(status, StatusCode::OK);
     let subtree_sig = parse_sign_subtree_response(&body).unwrap();
     let msg = build_cosigned_message(
-        &KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap(),
+        &KeyName::new(identity.mirror_cosigner_name().to_owned()).unwrap(),
         0,
-        LOG_ORIGIN,
+        identity.log_origin(),
         0,
         16,
         &root,
@@ -897,7 +1004,7 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
             vec![
                 "-c".to_owned(),
                 format!(
-                    "test \"$ARKAVO_KMS_KEY_ID\" = \"arn:aws:kms:us-east-1:111122223333:key/abc\" && printf '%s' '{dek_b64}'"
+                    "cat >/dev/null && test \"$ARKAVO_KMS_KEY_ID\" = \"arn:aws:kms:us-east-1:111122223333:key/abc\" && printf '%s' '{dek_b64}'"
                 ),
             ],
             true,
@@ -977,21 +1084,23 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
     }
 
     // End-to-end mirror handshake using EnvelopeSealedSigner.
+    let identity = default_identity();
     let (entries, _, hashes) = build_log(8);
     let handle = MirrorHandle::open(
         &dir.path().join("public"),
         &dir.path().join("private/ticket.key"),
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::new(signer_kms),
         vec![ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app = handle.router();
+    let app = handle.submission_router();
     let (ca_note, mirror_sigs) =
         push_tree_with_ca(&app, &ca_key, &entries, &hashes, 0, 8, CA_TIMESTAMP_SECS).await;
     let mirror_note = Note::new(ca_note.text(), &mirror_sigs).unwrap();
     let mirror_verifier = SubtreeV1Verifier::new(
-        KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap(),
+        KeyName::new(identity.mirror_cosigner_name().to_owned()).unwrap(),
         mirror_key.public_key().clone(),
     )
     .unwrap();
@@ -1102,6 +1211,7 @@ fn private_files_refuse_bad_permissions_and_symlinks() {
     ));
 
     // 4. ticket.key: bad modes and symlinks refused.
+    let identity = default_identity();
     let public_dir = dir.path().join("public");
     let ticket_path = dir.path().join("private/ticket.key");
     let mirror_signer: Arc<dyn Signer> =
@@ -1109,9 +1219,10 @@ fn private_files_refuse_bad_permissions_and_symlinks() {
     let _handle = MirrorHandle::open(
         &public_dir,
         &ticket_path,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
     let ticket_meta = fs::symlink_metadata(&ticket_path).unwrap();
@@ -1123,9 +1234,10 @@ fn private_files_refuse_bad_permissions_and_symlinks() {
         MirrorHandle::open(
             &public_dir,
             &ticket_path,
-            LOG_ORIGIN,
+            identity.clone(),
             Arc::clone(&mirror_signer),
             vec![ca_key.public_key().clone()],
+            None,
         ),
         Err(MirrorError::Key(KeyError::Permissions(_)))
     ));
@@ -1137,9 +1249,10 @@ fn private_files_refuse_bad_permissions_and_symlinks() {
         MirrorHandle::open(
             &public_dir,
             &ticket_link,
-            LOG_ORIGIN,
+            identity,
             mirror_signer,
             vec![ca_key.public_key().clone()],
+            None,
         ),
         Err(MirrorError::Key(KeyError::Permissions(_)))
     ));
@@ -1148,6 +1261,7 @@ fn private_files_refuse_bad_permissions_and_symlinks() {
 #[tokio::test]
 async fn ticket_key_strictly_separated_from_public_tile_dir() {
     let keys = test_keys();
+    let origin = keys.identity.log_origin();
     let root_dir = tempfile::tempdir().unwrap();
     let public_dir = root_dir.path().join("public");
     let private_dir = root_dir.path().join("private");
@@ -1157,9 +1271,10 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
         MirrorHandle::open(
             &public_dir,
             &public_dir.join("ticket.key"),
-            LOG_ORIGIN,
+            keys.identity.clone(),
             Arc::clone(&keys.mirror_signer),
             vec![keys.ca_key.public_key().clone()],
+            None,
         ),
         Err(MirrorError::TicketKeyInPublicDir)
     ));
@@ -1169,9 +1284,10 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
         MirrorHandle::open(
             &public_dir,
             &public_dir.join("sub/ticket.key"),
-            LOG_ORIGIN,
+            keys.identity.clone(),
             Arc::clone(&keys.mirror_signer),
             vec![keys.ca_key.public_key().clone()],
+            None,
         ),
         Err(MirrorError::TicketKeyInPublicDir)
     ));
@@ -1186,9 +1302,10 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
             MirrorHandle::open(
                 &public_dir,
                 &sneak_link.join("ticket.key"),
-                LOG_ORIGIN,
+                keys.identity.clone(),
                 Arc::clone(&keys.mirror_signer),
                 vec![keys.ca_key.public_key().clone()],
+                None,
             ),
             Err(MirrorError::TicketKeyInPublicDir)
         ));
@@ -1202,9 +1319,10 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
         MirrorHandle::open(
             &public_dir,
             &valid_ticket,
-            LOG_ORIGIN,
+            keys.identity.clone(),
             Arc::clone(&keys.mirror_signer),
             vec![keys.ca_key.public_key().clone()],
+            None,
         ),
         Err(MirrorError::LegacyTicketKeyInPublicDir)
     ));
@@ -1213,7 +1331,7 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
     // Valid separated ticket.key: ticket sealed before restart remains valid after restart!
     let (entries, root, hashes) = build_log(TREE);
     let reader = MapReader { hashes: &hashes };
-    let text = CheckpointText::new(LOG_ORIGIN, TREE, root, &[]).unwrap();
+    let text = CheckpointText::new(origin, TREE, root, &[]).unwrap();
     let ca_sig = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS, &text);
     let ca_note = Note::new(&text.to_bytes(), std::slice::from_ref(&ca_sig)).unwrap();
     let ranges: Vec<_> = package_ranges(0, TREE).collect();
@@ -1225,12 +1343,13 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
     let handle1 = MirrorHandle::open(
         &public_dir,
         &valid_ticket,
-        LOG_ORIGIN,
+        keys.identity.clone(),
         Arc::clone(&keys.mirror_signer),
         vec![keys.ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app1 = handle1.router();
+    let app1 = handle1.submission_router();
     let add_cp = serialize_add_checkpoint_request(0, &[], &ca_note).unwrap();
     let (status, _, _) = send(&app1, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
     assert_eq!(status, StatusCode::OK);
@@ -1253,12 +1372,13 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
     let handle2 = MirrorHandle::open(
         &public_dir,
         &valid_ticket,
-        LOG_ORIGIN,
+        keys.identity.clone(),
         Arc::clone(&keys.mirror_signer),
         vec![keys.ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app2 = handle2.router();
+    let app2 = handle2.submission_router();
     let (status, _, _) = send(
         &app2,
         post(
@@ -1278,6 +1398,8 @@ async fn ticket_key_strictly_separated_from_public_tile_dir() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
+    let identity = default_identity();
+    let origin = identity.log_origin();
     let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_key_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_key_b = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
@@ -1285,8 +1407,8 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
 
     let mirror_signer: Arc<dyn Signer> =
         Arc::new(SoftwareSigner::from_key(SignerRole::MirrorCosigner, mirror_key).unwrap());
-    let ca_name = KeyName::new(CA_COSIGNER_NAME.to_owned()).unwrap();
-    let mirror_name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap();
+    let ca_name = KeyName::new(identity.ca_cosigner_name().to_owned()).unwrap();
+    let mirror_name = KeyName::new(identity.mirror_cosigner_name().to_owned()).unwrap();
     let verifier_a =
         SubtreeV1Verifier::new(ca_name.clone(), ca_key_a.public_key().clone()).unwrap();
     let verifier_b = SubtreeV1Verifier::new(ca_name, ca_key_b.public_key().clone()).unwrap();
@@ -1296,7 +1418,7 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
     let root_dir = tempfile::tempdir().unwrap();
     let public_dir = root_dir.path().join("public");
     let ticket_key = root_dir.path().join("private/ticket.key");
-    let checkpoint_url = format!("/mtc/{}/checkpoint", origin_hash(LOG_ORIGIN));
+    let checkpoint_url = format!("/mtc/{}/checkpoint", identity.origin_hash());
 
     // Build a continuous 320-entry log; commit in stages: 257 (Key A) -> 300 (Key B) -> 320 (Key B).
     let (entries, _, hashes) = build_log(320);
@@ -1306,16 +1428,17 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
     let handle_p1 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key_a.public_key().clone()],
+        None,
     )
     .unwrap();
     let app_p1 = handle_p1.router();
 
     // Unknown Key C (and not-yet-configured Key B) rejected 403.
     let root_257 = tree_hash(257, &reader).unwrap();
-    let text_257 = CheckpointText::new(LOG_ORIGIN, 257, root_257, &[]).unwrap();
+    let text_257 = CheckpointText::new(origin, 257, root_257, &[]).unwrap();
     for untrusted in [&ca_key_b, &ca_key_c] {
         let sig = sign_ca_checkpoint(untrusted, CA_TIMESTAMP_SECS, &text_257);
         let note = Note::new(&text_257.to_bytes(), &[sig]).unwrap();
@@ -1351,9 +1474,10 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
     let handle_p2 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key_a.public_key().clone(), ca_key_b.public_key().clone()],
+        None,
     )
     .unwrap();
     let app_p2 = handle_p2.router();
@@ -1365,7 +1489,7 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
 
     // Unknown Key C is STILL rejected 403.
     let root_300 = tree_hash(300, &reader).unwrap();
-    let text_300 = CheckpointText::new(LOG_ORIGIN, 300, root_300, &[]).unwrap();
+    let text_300 = CheckpointText::new(origin, 300, root_300, &[]).unwrap();
     let proof_257_300 = consistency_proof(300, 257, &reader).unwrap();
     let sig_c = sign_ca_checkpoint(&ca_key_c, CA_TIMESTAMP_SECS + 10, &text_300);
     let note_c = Note::new(&text_300.to_bytes(), &[sig_c]).unwrap();
@@ -1388,7 +1512,7 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
     // Equivocation across keys (same size 257, different root hash signed by Key B) -> 422!
     let (_, forked_root_257, _) = build_log_with_prefix("forked", 257);
     assert_ne!(forked_root_257, root_257);
-    let equiv_text = CheckpointText::new(LOG_ORIGIN, 257, forked_root_257, &[]).unwrap();
+    let equiv_text = CheckpointText::new(origin, 257, forked_root_257, &[]).unwrap();
     let equiv_sig_b = sign_ca_checkpoint(&ca_key_b, CA_TIMESTAMP_SECS + 10, &equiv_text);
     let equiv_note_b = Note::new(&equiv_text.to_bytes(), &[equiv_sig_b]).unwrap();
     let req_equiv = serialize_add_checkpoint_request(257, &[], &equiv_note_b).unwrap();
@@ -1405,7 +1529,7 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
         },
     )
     .unwrap();
-    let forked_text_300 = CheckpointText::new(LOG_ORIGIN, 300, forked_root_300, &[]).unwrap();
+    let forked_text_300 = CheckpointText::new(origin, 300, forked_root_300, &[]).unwrap();
     let forked_sig_b = sign_ca_checkpoint(&ca_key_b, CA_TIMESTAMP_SECS + 10, &forked_text_300);
     let forked_note_b = Note::new(&forked_text_300.to_bytes(), &[forked_sig_b]).unwrap();
     let req_fork = serialize_add_checkpoint_request(257, &forked_proof, &forked_note_b).unwrap();
@@ -1447,7 +1571,7 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
     let (status, _, body) = send(&app_p2, post("/mtc/mirror/sign-subtree", None, sub_req)).await;
     assert_eq!(status, StatusCode::OK);
     let sub_sig = parse_sign_subtree_response(&body).unwrap();
-    assert!(mirror_verifier.verify_subtree(LOG_ORIGIN, &sub, &sub_hash, &sub_sig));
+    assert!(mirror_verifier.verify_subtree(origin, &sub, &sub_hash, &sub_sig));
 
     drop(app_p2);
     drop(handle_p2);
@@ -1456,9 +1580,10 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
     let handle_p3 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key_b.public_key().clone()],
+        None,
     )
     .unwrap();
     let app_p3 = handle_p3.router();
@@ -1470,7 +1595,7 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
 
     // Retired Key A is now rejected 403.
     let root_320 = tree_hash(320, &reader).unwrap();
-    let text_320 = CheckpointText::new(LOG_ORIGIN, 320, root_320, &[]).unwrap();
+    let text_320 = CheckpointText::new(origin, 320, root_320, &[]).unwrap();
     let proof_300_320 = consistency_proof(320, 300, &reader).unwrap();
     let sig_a_retired = sign_ca_checkpoint(&ca_key_a, CA_TIMESTAMP_SECS + 30, &text_320);
     let note_a_retired = Note::new(&text_320.to_bytes(), &[sig_a_retired]).unwrap();
@@ -1506,6 +1631,8 @@ async fn multi_ca_zero_downtime_rotation_key_a_to_key_b_and_reject_key_c() {
 
 #[tokio::test]
 async fn multi_ca_dual_signed_checkpoint_and_forged_sig_rejection() {
+    let identity = default_identity();
+    let origin = identity.log_origin();
     let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_key_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_key_b = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
@@ -1517,16 +1644,17 @@ async fn multi_ca_dual_signed_checkpoint_and_forged_sig_rejection() {
     let handle = MirrorHandle::open(
         &root_dir.path().join("public"),
         &root_dir.path().join("private/ticket.key"),
-        LOG_ORIGIN,
+        identity.clone(),
         mirror_signer,
         vec![ca_key_a.public_key().clone(), ca_key_b.public_key().clone()],
+        None,
     )
     .unwrap();
     let app = handle.router();
 
     let (entries, root, hashes) = build_log(8);
     let reader = MapReader { hashes: &hashes };
-    let text = CheckpointText::new(LOG_ORIGIN, 8, root, &[]).unwrap();
+    let text = CheckpointText::new(origin, 8, root, &[]).unwrap();
 
     // Valid Key A + FORGED Key B signature -> fail closed (403).
     let sig_a = sign_ca_checkpoint(&ca_key_a, CA_TIMESTAMP_SECS, &text);
@@ -1535,7 +1663,7 @@ async fn multi_ca_dual_signed_checkpoint_and_forged_sig_rejection() {
         .to_vec();
     forged_b_bytes[12] ^= 0xFF;
     let sig_b_forged = NoteSignature::new(
-        KeyName::new(CA_COSIGNER_NAME.to_owned()).unwrap(),
+        KeyName::new(identity.ca_cosigner_name().to_owned()).unwrap(),
         sign_ca_checkpoint(&ca_key_b, CA_TIMESTAMP_SECS, &text).id(),
         forged_b_bytes,
     );
@@ -1566,7 +1694,7 @@ async fn multi_ca_dual_signed_checkpoint_and_forged_sig_rejection() {
 
     let (status, _, published) = send(
         &app,
-        get(&format!("/mtc/{}/checkpoint", origin_hash(LOG_ORIGIN))),
+        get(&format!("/mtc/{}/checkpoint", identity.origin_hash())),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1577,6 +1705,7 @@ async fn multi_ca_dual_signed_checkpoint_and_forged_sig_rejection() {
 
 #[test]
 fn mirror_open_rejects_empty_duplicate_wrong_level_or_reused_ca_keys() {
+    let identity = default_identity();
     let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_l87 = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
@@ -1593,9 +1722,10 @@ fn mirror_open_rejects_empty_duplicate_wrong_level_or_reused_ca_keys() {
         MirrorHandle::open(
             &public_dir,
             &ticket_key,
-            LOG_ORIGIN,
+            identity.clone(),
             Arc::clone(&mirror_signer),
             Vec::new(),
+            None,
         ),
         Err(MirrorError::NoCaKeys)
     ));
@@ -1605,9 +1735,10 @@ fn mirror_open_rejects_empty_duplicate_wrong_level_or_reused_ca_keys() {
         MirrorHandle::open(
             &public_dir,
             &ticket_key,
-            LOG_ORIGIN,
+            identity.clone(),
             Arc::clone(&mirror_signer),
             vec![ca_l87.public_key().clone()],
+            None,
         ),
         Err(MirrorError::Key(KeyError::Encoding(_)))
     ));
@@ -1617,9 +1748,10 @@ fn mirror_open_rejects_empty_duplicate_wrong_level_or_reused_ca_keys() {
         MirrorHandle::open(
             &public_dir,
             &ticket_key,
-            LOG_ORIGIN,
+            identity.clone(),
             Arc::clone(&mirror_signer),
             vec![ca_a.public_key().clone(), ca_a.public_key().clone()],
+            None,
         ),
         Err(MirrorError::Signer(SignerError::SharedSpki { .. }))
     ));
@@ -1629,9 +1761,10 @@ fn mirror_open_rejects_empty_duplicate_wrong_level_or_reused_ca_keys() {
         MirrorHandle::open(
             &public_dir,
             &ticket_key,
-            LOG_ORIGIN,
+            identity,
             mirror_signer,
             vec![mirror_pub],
+            None,
         ),
         Err(MirrorError::Signer(SignerError::SharedSpki { .. }))
     ));
@@ -1648,13 +1781,21 @@ fn toml_config_parses_multi_ca_and_backends_and_rejects_unknown_fields() {
     let valid = r#"
 dir = "/var/lib/activity-mtcd/public"
 private_state_dir = "/var/lib/activity-mtcd/private"
+ca_trust_anchor_id = "54321.1001"
+mirror_trust_anchor_id = "54321.1002"
+log_number = 2
 mirror_signer_backend = "pkcs11"
 ca_public_keys = ["/etc/mtcd/ca-old.spki.pem", "/etc/mtcd/ca-new.spki.pem"]
 log_operator_spki = "/etc/mtcd/log-op.spki.pem"
 listen = "127.0.0.1:8701"
 public_listen = "127.0.0.1:8700"
-tls_cert = "/etc/mtcd/tls.cert.pem"
-tls_key = "/etc/mtcd/tls.key.pem"
+admin_listen = "127.0.0.1:8702"
+shutdown_timeout_secs = 20
+submit_cert = "/etc/mtcd/submit.cert.pem"
+submit_key = "/etc/mtcd/submit.key.pem"
+submit_client_auth_root = "/etc/mtcd/client-root.pem"
+public_cert = "/etc/mtcd/public.cert.pem"
+public_key = "/etc/mtcd/public.key.pem"
 
 [mirror_signer_pkcs11]
 module_path = "/usr/lib/softhsm/libsofthsm2.so"
@@ -1663,19 +1804,29 @@ key_label = "mirror-cosigner"
 pin_file = "/run/secrets/hsm.pin"
 "#;
     let cfg = MirrorFileConfig::from_toml_str(valid).unwrap();
+    assert_eq!(cfg.ca_trust_anchor_id.as_deref(), Some("54321.1001"));
+    assert_eq!(cfg.mirror_trust_anchor_id.as_deref(), Some("54321.1002"));
+    assert_eq!(cfg.log_number, Some(2));
     assert_eq!(cfg.mirror_signer_backend, Some(SignerBackend::Pkcs11));
     assert_eq!(cfg.ca_public_keys.as_ref().unwrap().len(), 2);
     assert_eq!(
         cfg.mirror_signer_pkcs11.as_ref().unwrap().key_label,
         "mirror-cosigner"
     );
+    assert_eq!(cfg.shutdown_timeout_secs, Some(20));
 
-    // Unknown top-level field rejected.
+    // Legacy shared `tls_cert` / unknown top-level field rejected.
     let bad = r#"
 dir = "/tmp/public"
 unknown_flag = true
 "#;
     assert!(MirrorFileConfig::from_toml_str(bad).is_err());
+
+    let shared_tls = r#"
+dir = "/tmp/public"
+tls_cert = "/etc/mtcd/shared.pem"
+"#;
+    assert!(MirrorFileConfig::from_toml_str(shared_tls).is_err());
 
     // Unknown nested field rejected.
     let bad_nested = r#"
@@ -1704,19 +1855,21 @@ bogus = 123
 #[tokio::test]
 async fn retiring_ca_key_reports_clear_error_and_same_size_resign_enables_zero_downtime_retirement()
 {
+    let identity = default_identity();
+    let origin = identity.log_origin();
     let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_key_a = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let ca_key_b = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
 
     let mirror_signer: Arc<dyn Signer> =
         Arc::new(SoftwareSigner::from_key(SignerRole::MirrorCosigner, mirror_key).unwrap());
-    let ca_name = KeyName::new(CA_COSIGNER_NAME.to_owned()).unwrap();
+    let ca_name = KeyName::new(identity.ca_cosigner_name().to_owned()).unwrap();
     let verifier_b = SubtreeV1Verifier::new(ca_name, ca_key_b.public_key().clone()).unwrap();
 
     let root_dir = tempfile::tempdir().unwrap();
     let public_dir = root_dir.path().join("public");
     let ticket_key = root_dir.path().join("private/ticket.key");
-    let checkpoint_url = format!("/mtc/{}/checkpoint", origin_hash(LOG_ORIGIN));
+    let checkpoint_url = format!("/mtc/{}/checkpoint", identity.origin_hash());
 
     let (entries, root_16, hashes) = build_log(16);
 
@@ -1724,13 +1877,14 @@ async fn retiring_ca_key_reports_clear_error_and_same_size_resign_enables_zero_d
     let handle_p1 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key_a.public_key().clone()],
+        None,
     )
     .unwrap();
     push_tree_with_ca(
-        &handle_p1.router(),
+        &handle_p1.submission_router(),
         &ca_key_a,
         &entries,
         &hashes,
@@ -1746,9 +1900,10 @@ async fn retiring_ca_key_reports_clear_error_and_same_size_resign_enables_zero_d
     let err = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key_b.public_key().clone()],
+        None,
     )
     .err()
     .expect("retiring key A before re-sign must fail");
@@ -1762,13 +1917,14 @@ async fn retiring_ca_key_reports_clear_error_and_same_size_resign_enables_zero_d
     let handle_p2 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key_a.public_key().clone(), ca_key_b.public_key().clone()],
+        None,
     )
     .unwrap();
-    let app_p2 = handle_p2.router();
-    let text_16 = CheckpointText::new(LOG_ORIGIN, 16, root_16, &[]).unwrap();
+    let app_p2 = handle_p2.submission_router();
+    let text_16 = CheckpointText::new(origin, 16, root_16, &[]).unwrap();
     let sig_b = sign_ca_checkpoint(&ca_key_b, CA_TIMESTAMP_SECS + 10, &text_16);
     let note_b = Note::new(&text_16.to_bytes(), &[sig_b]).unwrap();
     let add_cp = serialize_add_checkpoint_request(16, &[], &note_b).unwrap();
@@ -1792,12 +1948,13 @@ async fn retiring_ca_key_reports_clear_error_and_same_size_resign_enables_zero_d
     let handle_p3 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity,
         Arc::clone(&mirror_signer),
         vec![ca_key_b.public_key().clone()],
+        None,
     )
     .unwrap();
-    let (status, _, published) = send(&handle_p3.router(), get(&checkpoint_url)).await;
+    let (status, _, published) = send(&handle_p3.public_router(), get(&checkpoint_url)).await;
     assert_eq!(status, StatusCode::OK);
     Note::from_bytes(&published)
         .unwrap()
@@ -1990,6 +2147,8 @@ fn envelope_and_private_file_edge_cases_fail_closed() {
 async fn mirror_timestamp_clamps_monotonically_across_clock_rollback() {
     const FUTURE_TS_SECS: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
 
+    let identity = default_identity();
+    let origin = identity.log_origin();
     let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
     let mirror_pub = mirror_key.public_key().clone();
     let ca_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
@@ -1999,7 +2158,7 @@ async fn mirror_timestamp_clamps_monotonically_across_clock_rollback() {
     let root_dir = tempfile::tempdir().unwrap();
     let public_dir = root_dir.path().join("public");
     let ticket_key = root_dir.path().join("private/ticket.key");
-    let checkpoint_url = format!("/mtc/{}/checkpoint", origin_hash(LOG_ORIGIN));
+    let checkpoint_url = format!("/mtc/{}/checkpoint", identity.origin_hash());
 
     let (entries, _root_20, hashes) = build_log(20);
     let reader = MapReader { hashes: &hashes };
@@ -2009,13 +2168,14 @@ async fn mirror_timestamp_clamps_monotonically_across_clock_rollback() {
     let handle1 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity.clone(),
         Arc::clone(&mirror_signer),
         vec![ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
     push_tree_with_ca(
-        &handle1.router(),
+        &handle1.submission_router(),
         &ca_key,
         &entries,
         &hashes,
@@ -2028,11 +2188,10 @@ async fn mirror_timestamp_clamps_monotonically_across_clock_rollback() {
 
     // Replace the persisted checkpoint's mirror signature with a valid future
     // timestamp (simulating a wall clock that subsequently stepped backwards).
-    let text_16 = CheckpointText::new(LOG_ORIGIN, 16, root_16, &[]).unwrap();
+    let text_16 = CheckpointText::new(origin, 16, root_16, &[]).unwrap();
     let ca_sig_16 = sign_ca_checkpoint(&ca_key, CA_TIMESTAMP_SECS, &text_16);
-    let mirror_name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).unwrap();
-    let future_msg =
-        build_cosigned_message(&mirror_name, FUTURE_TS_SECS, LOG_ORIGIN, 0, 16, &root_16);
+    let mirror_name = KeyName::new(identity.mirror_cosigner_name().to_owned()).unwrap();
+    let future_msg = build_cosigned_message(&mirror_name, FUTURE_TS_SECS, origin, 0, 16, &root_16);
     let future_raw = mirror_signer.sign(&future_msg).unwrap();
     let mirror_id = signed_note::compute_key_id(
         &mirror_name,
@@ -2051,9 +2210,10 @@ async fn mirror_timestamp_clamps_monotonically_across_clock_rollback() {
     let handle2 = MirrorHandle::open(
         &public_dir,
         &ticket_key,
-        LOG_ORIGIN,
+        identity,
         Arc::clone(&mirror_signer),
         vec![ca_key.public_key().clone()],
+        None,
     )
     .unwrap();
     let app2 = handle2.router();
@@ -2085,4 +2245,973 @@ async fn mirror_timestamp_clamps_monotonically_across_clock_rollback() {
         clamped_ts_secs >= FUTURE_TS_SECS,
         "mirror timestamp {clamped_ts_secs} must not regress below persisted {FUTURE_TS_SECS}"
     );
+}
+
+#[tokio::test]
+async fn tampered_entries_bad_proofs_and_rollback_do_not_advance_checkpoint() {
+    let keys = test_keys();
+    let origin = keys.identity.log_origin();
+    let root_dir = tempfile::tempdir().unwrap();
+    let handle = MirrorHandle::open(
+        &root_dir.path().join("public"),
+        &root_dir.path().join("private/ticket.key"),
+        keys.identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+    let submit = handle.submission_router();
+    let public = handle.public_router();
+
+    let (entries, _, hashes) = build_log(30);
+    let reader = MapReader { hashes: &hashes };
+    push_tree_with_ca(
+        &submit,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        10,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    let (_, _, initial_published) = send(&public, get(&keys.identity.ca_checkpoint_path())).await;
+
+    // Advance pending checkpoint from 10 -> 20 cleanly.
+    let root_20 = tree_hash(20, &reader).unwrap();
+    let text_20 = CheckpointText::new(origin, 20, root_20, &[]).unwrap();
+    let sig_20 = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS + 5, &text_20);
+    let note_20 = Note::new(&text_20.to_bytes(), &[sig_20]).unwrap();
+    let proof_10_20 = consistency_proof(20, 10, &reader).unwrap();
+    let add_cp = serialize_add_checkpoint_request(10, &proof_10_20, &note_20).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1. Modified entry byte -> 422 and published checkpoint stays at 10.
+    let mut bad_entry_pkg = package_for(&entries, 20, 10, 20, &reader);
+    bad_entry_pkg.entries[0][0] ^= 0x01;
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            upload_for(10, 20, &[], &[bad_entry_pkg]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, _, still_10) = send(&public, get(&keys.identity.ca_checkpoint_path())).await;
+    assert_eq!(still_10, initial_published);
+
+    // 2. Corrupted subtree consistency proof -> 422 and published checkpoint stays at 10.
+    let mut bad_proof_pkg = package_for(&entries, 20, 10, 20, &reader);
+    if let Some(first) = bad_proof_pkg.proof.first_mut() {
+        first.0[0] ^= 0xFF;
+    } else {
+        bad_proof_pkg.proof.push(Hash([0xAA; 32]));
+    }
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            upload_for(10, 20, &[], &[bad_proof_pkg]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, _, still_10) = send(&public, get(&keys.identity.ca_checkpoint_path())).await;
+    assert_eq!(still_10, initial_published);
+
+    // 3. Stale old_size / older tree size on add-checkpoint -> 409 text/x.tlog.size.
+    let root_5 = tree_hash(5, &reader).unwrap();
+    let text_5 = CheckpointText::new(origin, 5, root_5, &[]).unwrap();
+    let sig_5 = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS + 10, &text_5);
+    let note_5 = Note::new(&text_5.to_bytes(), &[sig_5]).unwrap();
+    let rollback_req = serialize_add_checkpoint_request(5, &[], &note_5).unwrap();
+    let (status, headers, body) = send(
+        &submit,
+        post("/mtc/mirror/add-checkpoint", None, rollback_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(tlog_witness::CONTENT_TYPE_TLOG_SIZE)
+    );
+    assert_eq!(body.as_ref(), b"20\n");
+
+    // 4. Older upload_end on add-entries -> 409 text/x.tlog.mirror-info.
+    let pkg_5 = package_for(&entries, 5, 0, 5, &reader);
+    let (status, headers, body) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            upload_for(0, 5, &[], &[pkg_5]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(tlog_mirror::MIRROR_INFO_CONTENT_TYPE)
+    );
+    let info = MirrorInfo::parse(&body).unwrap();
+    assert_eq!((info.tree_size, info.next_entry), (20, 10));
+
+    // Published checkpoint never regressed.
+    let (_, _, still_10) = send(&public, get(&keys.identity.ca_checkpoint_path())).await;
+    assert_eq!(still_10, initial_published);
+}
+
+#[test]
+fn identity_validation_relative_oid_and_documentation_pen_policy() {
+    let id = MirrorIdentity::new("54321.1001", "54321.1002", 3).unwrap();
+    assert_eq!(id.ca_id_dotted(), "54321.1001");
+    assert_eq!(id.mirror_id_dotted(), "54321.1002");
+    assert_eq!(id.log_number(), 3);
+    assert_eq!(id.ca_cosigner_name(), "oid/1.3.6.1.4.1.54321.1001");
+    assert_eq!(id.mirror_cosigner_name(), "oid/1.3.6.1.4.1.54321.1002");
+    assert_eq!(id.log_origin(), "oid/1.3.6.1.4.1.54321.1001.0.3");
+    assert_eq!(id.ca_log_prefix(), "/mtc/ca/54321.1001/3");
+    assert_eq!(id.ca_checkpoint_path(), "/mtc/ca/54321.1001/3/checkpoint");
+    assert_eq!(id.ca_landmarks_path(), "/mtc/ca/54321.1001/3/landmarks");
+    assert!(!id.uses_documentation_pen());
+    assert!(id.validate_pen_policy(false, false).is_ok());
+
+    // Canonical base-128 encoding checks.
+    assert_eq!(
+        TrustAnchorId::from_dotted("32473.1001", "ca")
+            .unwrap()
+            .contents(),
+        &[0x81, 0xfd, 0x59, 0x87, 0x69]
+    );
+    assert_eq!(
+        TrustAnchorId::from_dotted("44363.49.32768", "ca")
+            .unwrap()
+            .contents(),
+        &[0x82, 0xda, 0x4b, 0x31, 0x82, 0x80, 0x00]
+    );
+
+    // 32 single-byte arcs succeed; 33 single-byte arcs exceed TAI-08 32-byte limit.
+    let exact_32 = (0..32).map(|_| "1").collect::<Vec<_>>().join(".");
+    let over_33 = (0..33).map(|_| "1").collect::<Vec<_>>().join(".");
+    assert!(TrustAnchorId::from_dotted(&exact_32, "ca").is_ok());
+    assert!(matches!(
+        TrustAnchorId::from_dotted(&over_33, "ca"),
+        Err(IdentityError::InvalidTrustAnchorId { role: "ca" })
+    ));
+
+    // Malformed RELATIVE-OIDs rejected.
+    for bad in ["", "01.2", "1.", ".1", "1..2", "abc", "1.-2"] {
+        assert!(
+            TrustAnchorId::from_dotted(bad, "ca").is_err(),
+            "{bad:?} must be rejected"
+        );
+    }
+
+    // Duplicate and overlapping OID prefixes rejected; sibling numeric prefixes allowed.
+    assert_eq!(
+        MirrorIdentity::new("54321.1001", "54321.1001", 1).unwrap_err(),
+        IdentityError::DuplicateTrustAnchorId
+    );
+    assert_eq!(
+        MirrorIdentity::new("54321.1001", "54321.1001.0.1", 1).unwrap_err(),
+        IdentityError::OverlappingTrustAnchorId
+    );
+    assert_eq!(
+        MirrorIdentity::new("54321.1001.0.1", "54321.1001", 1).unwrap_err(),
+        IdentityError::OverlappingTrustAnchorId
+    );
+    assert!(MirrorIdentity::new("54321.100", "54321.1001", 1).is_ok());
+    assert_eq!(
+        MirrorIdentity::new("54321.1001", "54321.1002", 0).unwrap_err(),
+        IdentityError::InvalidLogNumber(0)
+    );
+
+    // Documentation PEN 32473 policy.
+    let doc = MirrorIdentity::documentation_default();
+    assert!(doc.uses_documentation_pen());
+    assert_eq!(
+        doc.validate_pen_policy(false, false).unwrap_err(),
+        IdentityError::DocumentationPenDisallowed
+    );
+    assert!(doc.validate_pen_policy(true, false).is_ok());
+    assert!(doc.validate_pen_policy(false, true).is_ok());
+
+    let mirror_doc = MirrorIdentity::new("54321.1001", "32473.1002", 1).unwrap();
+    assert!(mirror_doc.uses_documentation_pen());
+    assert_eq!(
+        mirror_doc.validate_pen_policy(false, false).unwrap_err(),
+        IdentityError::DocumentationPenDisallowed
+    );
+}
+
+#[tokio::test]
+async fn non_documentation_pen_end_to_end_mirror_and_tile_serving() {
+    let custom_id = MirrorIdentity::new("54321.1001", "54321.1002", 3).unwrap();
+    let keys = test_keys_for(custom_id.clone());
+    let log_op = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let (entries, root, hashes) = build_log(TREE);
+    let reader = MapReader { hashes: &hashes };
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let handle = MirrorHandle::open(
+        &root_dir.path().join("public"),
+        &root_dir.path().join("private/ticket.key"),
+        custom_id.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        Some(log_op.public_key().clone()),
+    )
+    .unwrap();
+    let submit = handle.submission_router();
+    let public = handle.public_router();
+
+    // Push checkpoint + entries under non-32473 PEN origin.
+    let (ca_note, mirror_sigs) = push_tree_with_identity(
+        &submit,
+        &custom_id,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        TREE,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    assert_eq!(mirror_sigs[0].name().as_str(), "oid/1.3.6.1.4.1.54321.1002");
+
+    // sign-subtree under non-32473 PEN.
+    let mirror_note = Note::new(ca_note.text(), &mirror_sigs).unwrap();
+    let whole = Subtree::new(0, TREE).unwrap();
+    let proof = subtree_consistency_proof(TREE, &whole, &reader).unwrap();
+    let sub_req = serialize_sign_subtree_request(0, TREE, &root, &proof, &mirror_note).unwrap();
+    let (status, _, body) = send(&submit, post("/mtc/mirror/sign-subtree", None, sub_req)).await;
+    assert_eq!(status, StatusCode::OK);
+    let sub_sig = parse_sign_subtree_response(&body).unwrap();
+    assert!(
+        keys.mirror_verifier
+            .verify_subtree(custom_id.log_origin(), &whole, &root, &sub_sig)
+    );
+
+    // Public checkpoint, landmarks, and tiles served at dynamic /mtc/ca/54321.1001/3/*
+    // and /mtc/<origin_hash>/*; hardcoded 32473.1001/1 returns 404.
+    let (status, _, cp_ca) = send(&public, get("/mtc/ca/54321.1001/3/checkpoint")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, cp_hash) = send(
+        &public,
+        get(&format!("/mtc/{}/checkpoint", custom_id.origin_hash())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cp_ca, cp_hash);
+
+    let full_tile = TlogTile::new(0, 0, TlogTile::FULL_WIDTH, None).path();
+    let (status, _, tile_bytes) =
+        send(&public, get(&format!("/mtc/ca/54321.1001/3/{full_tile}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tile_bytes.len(), 256 * 32);
+
+    let (status, _, tile_hash) = send(
+        &public,
+        get(&format!("/mtc/{}/{full_tile}", custom_id.origin_hash())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tile_bytes, tile_hash);
+
+    let (status, _, lm) = send(&public, get("/mtc/ca/54321.1001/3/landmarks")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lm.as_ref(), EMPTY_LANDMARKS.as_bytes());
+
+    for old_path in [
+        "/mtc/ca/32473.1001/1/checkpoint",
+        "/mtc/ca/32473.1001/1/landmarks",
+        &format!("/mtc/ca/32473.1001/1/{full_tile}"),
+    ] {
+        let (status, _, _) = send(&public, get(old_path)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{old_path}");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn landmarks_cose_publication_monotonic_updates_restart_and_fail_closed() {
+    use coset::{
+        CborSerializable, CoseSign1, CoseSign1Builder, HeaderBuilder, TaggedCborSerializable, iana,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let identity = MirrorIdentity::new("54321.1001", "54321.1002", 1).unwrap();
+    let keys = test_keys_for(identity.clone());
+    let log_op = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let wrong_op = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let public_dir = root_dir.path().join("public");
+    let ticket_key = root_dir.path().join("private/ticket.key");
+
+    // 1. Without log_operator_key configured, POST /mtc/mirror/landmarks fails closed (403).
+    {
+        let no_op_dir = tempfile::tempdir().unwrap();
+        let handle = MirrorHandle::open(
+            &no_op_dir.path().join("public"),
+            &no_op_dir.path().join("private/ticket.key"),
+            identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        )
+        .unwrap();
+        let cose = sign_landmarks_cose(&log_op, identity.log_origin(), b"0\n0 0\n").unwrap();
+        let (status, _, _) = send(
+            &handle.submission_router(),
+            post("/mtc/mirror/landmarks", Some(COSE_SIGN1_MEDIA_TYPE), cose),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // 2. Open with log_operator_key configured.
+    let handle = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        Some(log_op.public_key().clone()),
+    )
+    .unwrap();
+    let submit = handle.submission_router();
+    let public = handle.public_router();
+
+    // Before any publication, GET /landmarks falls back to 0\n0 0\n.
+    let (status, _, body) = send(&public, get(&identity.ca_landmarks_path())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"0\n0 0\n");
+
+    // POST /mtc/mirror/landmarks is NEVER mounted on the public router (404).
+    let empty_cose = sign_landmarks_cose(&log_op, identity.log_origin(), b"0\n0 0\n").unwrap();
+    let (status, _, _) = send(
+        &public,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            empty_cose.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Commit tree size 16.
+    let (entries, _, hashes) = build_log(32);
+    push_tree_with_identity(
+        &submit,
+        &identity,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        16,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+
+    // Ahead of committed tree size (20 > 16) -> 409 Conflict; /landmarks unchanged.
+    let exp1 = now_secs + 3600;
+    let ahead_doc = format!("1\n20 {exp1}\n0 0\n");
+    let ahead_cose =
+        sign_landmarks_cose(&log_op, identity.log_origin(), ahead_doc.as_bytes()).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            ahead_cose,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, _, still_empty) = send(&public, get(&identity.ca_landmarks_path())).await;
+    assert_eq!(still_empty.as_ref(), b"0\n0 0\n");
+
+    // Valid landmark 1 at committed tree size 16 -> 200 OK; served live on GET /landmarks!
+    let doc1 = format!("1\n16 {exp1}\n0 0\n");
+    let cose1 = sign_landmarks_cose(&log_op, identity.log_origin(), doc1.as_bytes()).unwrap();
+    let (status, _, body) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose1.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    let (status, _, served1) = send(&public, get(&identity.ca_landmarks_path())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(served1.as_ref(), doc1.as_bytes());
+
+    // Advance committed tree to 32 and publish monotonic landmark 2 (using plain `application/cose`).
+    push_tree_with_identity(
+        &submit,
+        &identity,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        16,
+        32,
+        CA_TIMESTAMP_SECS + 10,
+    )
+    .await;
+    let exp2 = exp1 + 3600;
+    let doc2 = format!("2\n32 {exp2}\n16 {exp1}\n0 0\n");
+    let cose2 = sign_landmarks_cose(&log_op, identity.log_origin(), doc2.as_bytes()).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some("application/cose"),
+            cose2.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, served2) = send(&public, get(&identity.ca_landmarks_path())).await;
+    assert_eq!(served2.as_ref(), doc2.as_bytes());
+
+    // Idempotent retry of landmark 2 -> 200 OK.
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/landmarks", Some(COSE_SIGN1_MEDIA_TYPE), cose2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Rollback to landmark 1 -> 409 Conflict.
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose1.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Equivocation (mutating landmark 1's tree_size from 16 to 15) -> 422 Unprocessable Entity.
+    let equiv_doc = format!("2\n32 {exp2}\n15 {exp1}\n0 0\n");
+    let equiv_cose =
+        sign_landmarks_cose(&log_op, identity.log_origin(), equiv_doc.as_bytes()).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            equiv_cose,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Invalid signature cases -> 403 Forbidden:
+    // (a) Wrong log-operator key.
+    let wrong_key_cose =
+        sign_landmarks_cose(&wrong_op, identity.log_origin(), doc2.as_bytes()).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            wrong_key_cose,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (b) Wrong log_origin AAD.
+    let wrong_origin_cose =
+        sign_landmarks_cose(&log_op, "oid/1.3.6.1.4.1.54321.1001.0.2", doc2.as_bytes()).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            wrong_origin_cose,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (c) Bit-flipped signature.
+    let mut tampered =
+        sign_landmarks_cose(&log_op, identity.log_origin(), doc2.as_bytes()).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            tampered,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Malformed COSE & mtc-tlog syntax -> 400 Bad Request:
+    // (a) Garbage CBOR.
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            b"not-cbor".to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // (b) Untagged COSE_Sign1.
+    let parsed_cose = CoseSign1::from_tagged_slice(&empty_cose).unwrap();
+    let untagged = parsed_cose.to_vec().unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            untagged,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // (c) Unprotected header present.
+    let mut with_unprotected = CoseSign1::from_tagged_slice(&empty_cose).unwrap();
+    with_unprotected.unprotected.iv = vec![1, 2, 3];
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            with_unprotected.to_tagged_vec().unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // (d) Wrong COSE protected content_type.
+    let bad_ct_cose = CoseSign1Builder::new()
+        .protected(
+            HeaderBuilder::new()
+                .algorithm(iana::Algorithm::ML_DSA_87)
+                .key_id(log_op.public_key().key_id().into_bytes())
+                .content_type("application/json".to_owned())
+                .build(),
+        )
+        .payload(doc2.as_bytes().to_vec())
+        .signature(vec![0u8; MlDsaLevel::L87.signature_len()])
+        .build()
+        .to_tagged_vec()
+        .unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            bad_ct_cose,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // (e) Valid COSE signature over malformed mtc-tlog syntax (missing expired tail).
+    let no_expired = format!("1\n16 {exp1}\n");
+    let bad_syntax_cose =
+        sign_landmarks_cose(&log_op, identity.log_origin(), no_expired.as_bytes()).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            bad_syntax_cose,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // (f) Oversized body -> 413 Payload Too Large.
+    let oversized = vec![0xD2u8; MAX_LANDMARKS_COSE_BYTES + 1];
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            oversized,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // (g) Wrong HTTP Content-Type -> 415 Unsupported Media Type.
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/landmarks", Some("text/plain"), empty_cose),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // 3. Restart durability: persisted landmarks reload cleanly and still enforce anti-rollback.
+    drop(submit);
+    drop(public);
+    drop(handle);
+
+    let reopened = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        Some(log_op.public_key().clone()),
+    )
+    .unwrap();
+    let (status, _, after_restart) = send(
+        &reopened.public_router(),
+        get(&identity.ca_landmarks_path()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_restart.as_ref(), doc2.as_bytes());
+    let (status, _, _) = send(
+        &reopened.submission_router(),
+        post("/mtc/mirror/landmarks", Some(COSE_SIGN1_MEDIA_TYPE), cose1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Direct COSE verification helper check.
+    let valid_cose = sign_landmarks_cose(&log_op, identity.log_origin(), doc2.as_bytes()).unwrap();
+    let verified =
+        verify_landmarks_cose(&valid_cose, identity.log_origin(), log_op.public_key()).unwrap();
+    assert_eq!(verified, doc2.as_bytes());
+    assert_eq!(
+        LandmarkDocument::parse(&verified, now_secs)
+            .unwrap()
+            .latest_landmark,
+        2
+    );
+}
+
+#[tokio::test]
+async fn split_routers_and_admin_endpoints_enforce_strict_boundaries_and_metrics() {
+    let identity = MirrorIdentity::new("54321.1001", "54321.1002", 1).unwrap();
+    let keys = test_keys_for(identity.clone());
+    let root_dir = tempfile::tempdir().unwrap();
+    let handle = MirrorHandle::open(
+        &root_dir.path().join("public"),
+        &root_dir.path().join("private/ticket.key"),
+        identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+
+    let submit = handle.submission_router();
+    let public = handle.public_router();
+    let admin = handle.admin_router();
+
+    // Every POST /mtc/mirror/* endpoint MUST return 404 on public_router.
+    for path in [
+        "/mtc/mirror/add-checkpoint",
+        "/mtc/mirror/add-entries",
+        "/mtc/mirror/sign-subtree",
+        "/mtc/mirror/landmarks",
+    ] {
+        let (status, _, _) = send(&public, post(path, None, Vec::new())).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "public router must return 404 for POST {path}"
+        );
+    }
+
+    // Read-only GET routes MUST return 404 on submission_router.
+    for path in [
+        identity.ca_checkpoint_path(),
+        identity.ca_landmarks_path(),
+        format!("/mtc/{}/checkpoint", identity.origin_hash()),
+        "/healthz".to_owned(),
+        "/metrics".to_owned(),
+    ] {
+        let (status, _, _) = send(&submit, get(&path)).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "submission router must return 404 for GET {path}"
+        );
+    }
+
+    // Trigger one valid commit and one rejected submission, then verify admin endpoints.
+    let (entries, _, hashes) = build_log(12);
+    push_tree_with_identity(
+        &submit,
+        &identity,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        12,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/add-checkpoint", None, b"bad".to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, body) = send(&admin, get("/healthz")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({ "status": "ok" })
+    );
+
+    let (status, _, body) = send(&admin, get("/readyz")).await;
+    assert_eq!(status, StatusCode::OK);
+    let ready: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ready["ready"], true);
+    assert_eq!(ready["committed_tree_size"], 12);
+    assert_eq!(ready["pending_tree_size"], 12);
+    assert_eq!(ready["stored_entries"], 12);
+    assert_eq!(ready["latest_landmark"], 0);
+
+    let (status, headers, body) = send(&admin, get("/metrics")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(PROMETHEUS_CONTENT_TYPE)
+    );
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("mtcd_committed_tree_size 12\n"));
+    assert!(text.contains("mtcd_pending_tree_size 12\n"));
+    assert!(text.contains("mtcd_stored_entries 12\n"));
+    assert!(
+        text.contains("mtcd_submissions_total{endpoint=\"add-checkpoint\",status=\"200\"} 1\n")
+    );
+    assert!(
+        text.contains("mtcd_submissions_total{endpoint=\"add-checkpoint\",status=\"400\"} 1\n")
+    );
+    assert!(text.contains("mtcd_submissions_total{endpoint=\"add-entries\",status=\"200\"} 1\n"));
+    assert!(text.contains(
+        "mtcd_rejected_transitions_total{endpoint=\"add-checkpoint\",reason=\"bad_request\"} 1\n"
+    ));
+}
+
+#[test]
+fn pqtls_provider_rejects_classical_keys_and_enforces_pq_groups() {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+    use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let p = pq_provider();
+    let groups: Vec<_> = p.kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(
+        groups,
+        vec![
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::MLKEM1024,
+        ]
+    );
+    assert!(
+        p.cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13)
+    );
+
+    let ecdsa = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+        .unwrap();
+    let ecdsa_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ecdsa.as_ref().to_vec()));
+    assert!(p.key_provider.load_private_key(ecdsa_der).is_err());
+
+    let mldsa = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+    let mldsa_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        mldsa.to_pkcs8_der().unwrap().to_vec(),
+    ));
+    assert!(p.key_provider.load_private_key(mldsa_der).is_ok());
+}
+
+#[test]
+fn review_regressions_identity_pen0_default_parity_and_landmark_tail_regrowth() {
+    use crate::{
+        DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER, DEFAULT_MIRROR_TRUST_ANCHOR_ID,
+        LandmarksTransitionError,
+    };
+
+    // MirrorIdentity::documentation_default() must match validated MirrorIdentity::new().
+    assert_eq!(
+        MirrorIdentity::documentation_default(),
+        MirrorIdentity::new(
+            DEFAULT_CA_TRUST_ANCHOR_ID,
+            DEFAULT_MIRROR_TRUST_ANCHOR_ID,
+            DEFAULT_LOG_NUMBER,
+        )
+        .unwrap()
+    );
+
+    // Reserved PEN 0 must be rejected.
+    assert!(matches!(
+        TrustAnchorId::from_dotted("0.1001", "ca"),
+        Err(IdentityError::InvalidTrustAnchorId { role: "ca" })
+    ));
+    assert!(matches!(
+        TrustAnchorId::from_dotted("0", "mirror"),
+        Err(IdentityError::InvalidTrustAnchorId { role: "mirror" })
+    ));
+
+    // Landmark tail regrowth across a latest_landmark advance must be rejected
+    // as equivocation (prev={10,9,8} -> next={11,10,9,8,7} must fail).
+    let now_secs = 1_750_000_000u64;
+    let prev = LandmarkDocument::parse(
+        format!(
+            "10\n100 {}\n90 {}\n80 {}\n",
+            now_secs + 300,
+            now_secs + 200,
+            now_secs - 10
+        )
+        .as_bytes(),
+        now_secs,
+    )
+    .unwrap();
+    let regrown = LandmarkDocument::parse(
+        format!(
+            "11\n110 {}\n100 {}\n90 {}\n80 {}\n50 {}\n",
+            now_secs + 400,
+            now_secs + 300,
+            now_secs + 200,
+            now_secs - 10,
+            now_secs - 50
+        )
+        .as_bytes(),
+        now_secs,
+    )
+    .unwrap();
+    assert_eq!(
+        LandmarkDocument::check_transition(Some(&prev), &regrown, 200),
+        Err(LandmarksTransitionError::Equivocation)
+    );
+
+    // Non-regrowing advance (same or higher oldest landmark) must succeed.
+    let valid_advance = LandmarkDocument::parse(
+        format!(
+            "11\n110 {}\n100 {}\n90 {}\n80 {}\n",
+            now_secs + 400,
+            now_secs + 300,
+            now_secs + 200,
+            now_secs - 10
+        )
+        .as_bytes(),
+        now_secs,
+    )
+    .unwrap();
+    assert_eq!(
+        LandmarkDocument::check_transition(Some(&prev), &valid_advance, 200),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn add_entries_trailing_bytes_rejected_without_mutating_mirror_state() {
+    let identity = MirrorIdentity::new("54321.1001", "54321.1002", 1).unwrap();
+    let keys = test_keys_for(identity.clone());
+    let root_dir = tempfile::tempdir().unwrap();
+    let handle = MirrorHandle::open(
+        &root_dir.path().join("public"),
+        &root_dir.path().join("private/ticket.key"),
+        identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+    let submit = handle.submission_router();
+
+    let (entries, root, hashes) = build_log(8);
+    let text = CheckpointText::new(identity.log_origin(), 8, root, &[]).unwrap();
+    let sig = sign_ca_checkpoint_for(&identity, &keys.ca_key, CA_TIMESTAMP_SECS, &text);
+    let note = Note::new(&text.to_bytes(), &[sig]).unwrap();
+    let add_cp = serialize_add_checkpoint_request(0, &[], &note).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Send valid entry package followed by trailing junk bytes.
+    let pkg = package_for(&entries, 8, 0, 8, &MapReader { hashes: &hashes });
+    let mut bad_upload = upload_for_origin(identity.log_origin(), 0, 8, &[], &[pkg]);
+    bad_upload.extend_from_slice(b"junk");
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            bad_upload,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Mirror state must remain completely untouched (0 stored entries, 0 committed).
+    let gauges = handle.gauges();
+    assert_eq!(gauges.stored_entries, 0);
+    assert_eq!(gauges.committed_tree_size, 0);
+    assert_eq!(gauges.pending_tree_size, 8);
+}
+
+#[cfg(unix)]
+#[test]
+fn load_cert_chain_and_tile_refuse_symlinks() {
+    use crate::load_cert_chain;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_file = dir.path().join("real.pem");
+    fs::write(&real_file, b"not-a-cert").unwrap();
+    let link_file = dir.path().join("link.pem");
+    symlink(&real_file, &link_file).unwrap();
+    assert!(load_cert_chain(&link_file).is_err());
+
+    let identity = MirrorIdentity::new("54321.1001", "54321.1002", 1).unwrap();
+    let keys = test_keys_for(identity.clone());
+    let public_dir = dir.path().join("public");
+    let handle = MirrorHandle::open(
+        &public_dir,
+        &dir.path().join("private/ticket.key"),
+        identity,
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+    let tile_dir = public_dir.join("tile/0");
+    fs::create_dir_all(&tile_dir).unwrap();
+    let outside = dir.path().join("outside-secret");
+    fs::write(&outside, b"secret-bytes").unwrap();
+    symlink(&outside, tile_dir.join("000")).unwrap();
+    assert!(handle.tile(None, "tile/0/000").is_none());
 }
