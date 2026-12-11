@@ -8,7 +8,7 @@
 
 use crate::error::MirrorError;
 use crate::keys::{KeyError, read_private_bytes};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read as _, Write};
 use std::path::{Component, Path, PathBuf};
 use tlog_tiles::{PathElem, TlogTile};
@@ -47,6 +47,36 @@ fn create_one_dir(dir: &Path, mode: Option<u32>) -> io::Result<()> {
     }
     let _ = mode;
     fs::create_dir(dir)
+}
+
+/// Acquires an exclusive non-blocking advisory lock on `dir/mirror.lock`.
+///
+/// The lock stays held for the lifetime of the returned [`File`]. Fails closed
+/// with [`MirrorError::Locked`] if another mirror instance already owns `dir`,
+/// and refuses symlinks or non-regular files at `mirror.lock`.
+pub(crate) fn lock_mirror_dir(dir: &Path) -> Result<File, MirrorError> {
+    let lock_path = dir.join("mirror.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(MirrorError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            "mirror.lock must be a regular file",
+        )));
+    }
+    file.try_lock().map_err(|err| match err {
+        TryLockError::WouldBlock => MirrorError::Locked,
+        TryLockError::Error(err) => MirrorError::Io(err),
+    })?;
+    Ok(file)
 }
 
 /// Writes `data` to `path` so a crash leaves the previous file or the new one.
@@ -100,7 +130,9 @@ pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: u64) -> io::Result<V
     Ok(out)
 }
 
-pub(crate) fn encode_bundle(entries: &[Vec<u8>]) -> Result<Vec<u8>, MirrorError> {
+pub(crate) fn encode_bundle<'a>(
+    entries: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Vec<u8>, MirrorError> {
     let mut out = Vec::new();
     for entry in entries {
         let len = u16::try_from(entry.len()).map_err(|_| MirrorError::EntryTooLarge)?;

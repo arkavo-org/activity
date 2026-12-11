@@ -8,6 +8,8 @@ use tlog_core::TlogError;
 /// Failure to open or update a mirror directory.
 #[derive(Debug, thiserror::Error)]
 pub enum MirrorError {
+    #[error("another process has this mirror directory open")]
+    Locked,
     #[error("cannot access mirror files: {0}")]
     Io(#[from] std::io::Error),
     #[error("mirror data is corrupt: {0}")]

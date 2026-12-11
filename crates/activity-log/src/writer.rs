@@ -94,7 +94,8 @@ impl LogWriter {
         let tiles = DirTiles::new(&self.dir);
         let hashes = Hashes::new(&checkpoint, &tiles, entries.len());
         for (index, entry) in (old_size..).zip(entries) {
-            let new = stored_hashes_for_record_hash(index, leaf_hash(entry)?, &hashes)?;
+            let new =
+                stored_hashes_for_record_hash(index, leaf_hash(entry, &self.origin)?, &hashes)?;
             let mut known = hashes.known.borrow_mut();
             known.extend((stored_hash_index(0, index)..).zip(new));
         }
@@ -176,7 +177,7 @@ impl LogWriter {
                     .collect();
                 let expected_hashes = hashes.read_hashes(&leaf_indexes)?;
                 for (entry, expected) in existing.iter().zip(expected_hashes) {
-                    if leaf_hash(entry)? != expected {
+                    if leaf_hash(entry, &self.origin)? != expected {
                         return Err(LogError::Corrupt("entry bundle"));
                     }
                 }

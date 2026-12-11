@@ -1878,6 +1878,7 @@ passphrase_file = "{}"
         assert_eq!(opened.handle.mirror_public_key(), *mirror_key.public_key());
         assert!(!public_dir.join("ticket.key").exists());
         assert!(private_dir.join("ticket.key").exists());
+        drop(opened);
 
         // External kms_command kms-envelope is allowed on 0.0.0.0 WITHOUT opt-in!
         #[cfg(unix)]

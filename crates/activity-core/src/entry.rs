@@ -328,6 +328,21 @@ impl Entry {
         self.check_all_parts(&self.envelope()?)
     }
 
+    /// Checks that the entry belongs to `origin`, has every part its envelope lists, and that they
+    /// match it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the envelope is malformed, belongs to another log, or a part is
+    /// missing, changed or not in the envelope.
+    pub fn check_complete_for(&self, origin: &str) -> Result<(), EntryError> {
+        let envelope = self.envelope()?;
+        if envelope.log_origin != origin {
+            return Err(EntryError::WrongOrigin);
+        }
+        self.check_all_parts(&envelope)
+    }
+
     fn check_all_parts(&self, envelope: &Envelope) -> Result<(), EntryError> {
         let mut listed = envelope.parts.keys();
         if let Some(missing) = listed.find(|kind| !self.parts.contains_key(kind)) {
@@ -556,6 +571,11 @@ mod tests {
         let d = Entry::decode(&e.encode()).unwrap();
         assert_eq!(d.verify(ORIGIN, &key()).unwrap().producer_seq, 0);
         assert!(d.verify("other.example", &key()).is_err());
+        assert!(d.check_complete_for(ORIGIN).is_ok());
+        assert!(matches!(
+            d.check_complete_for("other.example"),
+            Err(EntryError::WrongOrigin)
+        ));
     }
 
     #[test]

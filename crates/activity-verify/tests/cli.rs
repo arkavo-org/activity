@@ -115,3 +115,42 @@ fn detects_altered_entry() {
     assert!(!run(&dir, &["log"]));
     assert!(!run(&dir, &["inclusion", "--index", "255"]));
 }
+
+#[test]
+fn detects_entry_belonging_to_another_log() {
+    use signed_note::Note;
+
+    const OTHER_ORIGIN: &str = "activity.arkavo.net/other";
+
+    let dir = tempdir().unwrap();
+    append(&dir, 1, "a");
+    let orig_bytes = fs::read(dir.path().join("checkpoint")).unwrap();
+    let orig_note = Note::from_bytes(&orig_bytes).unwrap();
+    let orig_text = std::str::from_utf8(orig_note.text()).unwrap();
+    let other_text = orig_text.replacen(ORIGIN, OTHER_ORIGIN, 1);
+
+    let other_signer =
+        MlDsa87NoteSigner::from_seed(KeyName::new(OTHER_ORIGIN.into()).unwrap(), &[8; 32]);
+    let mut forged_note = Note::new(other_text.as_bytes(), &[]).unwrap();
+    forged_note.add_sigs(&[&other_signer]).unwrap();
+    fs::write(dir.path().join("checkpoint"), forged_note.to_bytes()).unwrap();
+
+    let run_other = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_activity-verify"))
+            .args(args)
+            .arg("--dir")
+            .arg(dir.path())
+            .args([
+                "--origin",
+                OTHER_ORIGIN,
+                "--vkey",
+                &other_signer.verifier().to_vkey(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    assert!(!run_other(&["inclusion", "--index", "0"]));
+    assert!(!run_other(&["log"]));
+}
