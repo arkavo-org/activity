@@ -215,3 +215,58 @@ fn creates_a_log_at_a_relative_path() {
     LogWriter::open(Path::new("log"), ORIGIN, signer()).unwrap();
     assert!(dir.path().join("log/checkpoint").exists());
 }
+
+#[test]
+fn rejects_entries_belonging_to_another_log_in_writer_and_replay() {
+    use activity_core::entry::EntryError;
+    use activity_core::note::sign_checkpoint;
+    use activity_log::read_checkpoint;
+    use tlog_checkpoint::CheckpointText;
+
+    const OTHER_ORIGIN: &str = "activity.arkavo.net/other";
+    let other_signer =
+        MlDsa87NoteSigner::from_seed(KeyName::new(OTHER_ORIGIN.into()).unwrap(), &[8; 32]);
+
+    // 1. Writer API must reject appending an entry whose envelope belongs to ORIGIN into OTHER_ORIGIN.
+    let other_dir = tempdir().unwrap();
+    let mut other_writer = LogWriter::open(other_dir.path(), OTHER_ORIGIN, other_signer).unwrap();
+    let err = other_writer.append(&[vector().encode()]).unwrap_err();
+    assert!(
+        matches!(err, LogError::Entry(EntryError::WrongOrigin)),
+        "expected WrongOrigin from LogWriter::append, got {err:?}"
+    );
+    assert_eq!(
+        read_checkpoint(
+            other_dir.path(),
+            OTHER_ORIGIN,
+            &MlDsa87NoteSigner::from_seed(KeyName::new(OTHER_ORIGIN.into()).unwrap(), &[8; 32])
+                .verifier()
+        )
+        .unwrap()
+        .size(),
+        0
+    );
+
+    // 2. Full-log verifier (`replay`) must reject a log whose tiles/checkpoint cover an entry from another log.
+    let forged_dir = tempdir().unwrap();
+    open(&forged_dir).append(&[vector().encode()]).unwrap();
+    let orig_cp = read_checkpoint(forged_dir.path(), ORIGIN, &signer().verifier()).unwrap();
+    let other_signer =
+        MlDsa87NoteSigner::from_seed(KeyName::new(OTHER_ORIGIN.into()).unwrap(), &[8; 32]);
+    let forged_cp =
+        CheckpointText::new(OTHER_ORIGIN, orig_cp.size(), *orig_cp.hash(), &[]).unwrap();
+    let forged_note = sign_checkpoint(&forged_cp, &other_signer).unwrap();
+    fs::write(forged_dir.path().join("checkpoint"), forged_note).unwrap();
+
+    let err = replay(
+        forged_dir.path(),
+        OTHER_ORIGIN,
+        &other_signer.verifier(),
+        |_, _| (),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, LogError::Entry(EntryError::WrongOrigin)),
+        "expected WrongOrigin from replay, got {err:?}"
+    );
+}

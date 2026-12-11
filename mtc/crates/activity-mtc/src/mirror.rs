@@ -15,8 +15,8 @@
 
 use crate::EMPTY_LANDMARKS;
 use crate::durable::{
-    create_dir_durably, load_entries, load_or_create_ticket_key_at, read_frontier, read_if_present,
-    read_regular_nofollow, u64_len, write_durably, write_frontier,
+    create_dir_durably, load_entries, load_or_create_ticket_key_at, lock_mirror_dir, read_frontier,
+    read_if_present, read_regular_nofollow, u64_len, write_durably, write_frontier,
 };
 use crate::error::MirrorError;
 use crate::identity::MirrorIdentity;
@@ -29,13 +29,16 @@ use crate::signer::{Signer, SignerError, SignerRole, require_distinct_spkis};
 use crate::tree::{self, MapReader};
 use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteVerifier, VerifierList};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tlog_checkpoint::CheckpointText;
-use tlog_core::{EMPTY_HASH, Hash, Subtree, tree_hash, verify_subtree_consistency_proof};
+use tlog_core::{
+    EMPTY_HASH, Hash, HashReader, Subtree, TlogError, record_hash, stored_hash_index,
+    stored_hashes_for_record_hash, tree_hash, verify_subtree_consistency_proof,
+};
 use tlog_cosignature::subtree_v1::{build_cosigned_message, checkpoint_cosignature};
 use tlog_mirror::{
     AddEntriesRequestHeader, EntryPackage, MirrorInfo, PACKAGE_ALIGNMENT, TicketSealer,
@@ -212,6 +215,7 @@ struct PublishedSnapshot {
 
 struct Mirror {
     dir: PathBuf,
+    _lock: File,
     identity: MirrorIdentity,
     signer: MirrorCosigner,
     ca_verifiers: Vec<SubtreeV1Verifier>,
@@ -255,8 +259,9 @@ impl MirrorHandle {
     ///
     /// Returns an error if `ca_public_keys` is empty, any key has the wrong
     /// ML-DSA level or duplicates another configured SPKI, `ticket_key_path` is
-    /// inside `dir` or has invalid permissions, the directory cannot be created,
-    /// or persisted checkpoints/landmarks fail integrity checks.
+    /// inside `dir` or has invalid permissions, the directory cannot be created
+    /// or is already opened by another mirror instance, or persisted
+    /// checkpoints/landmarks fail integrity checks.
     pub fn open(
         dir: &Path,
         ticket_key_path: &Path,
@@ -532,12 +537,14 @@ impl Mirror {
 
         let dir = std::path::absolute(dir)?;
         create_dir_durably(&dir)?;
+        let lock = lock_mirror_dir(&dir)?;
         let ticket_key = load_or_create_ticket_key_at(&dir, ticket_key_path)?;
         let sealer = TicketSealer::new(&ticket_key);
         drop(ticket_key);
 
         let mut mirror = Self {
             dir,
+            _lock: lock,
             identity,
             signer,
             ca_verifiers,
@@ -680,16 +687,23 @@ impl Mirror {
             )));
         }
         let body_len = u64_len(body.len())?;
-        match self.ingest(&mut cursor, &header, &target, body_len)? {
+        let mut staged = StagedEntries::new(&self.entries, &self.hashes);
+        match ingest(&mut cursor, &header, &target, body_len, &mut staged)? {
             Ingest::BadRequest => Ok(AddEntries::BadRequest),
             Ingest::Rejected { saved } => {
                 if saved {
-                    self.persist_entries_from(header.upload_start)?;
+                    persist_staged_entries(&self.dir, &staged)?;
+                    let (added_entries, added_hashes) = staged.into_parts();
+                    self.entries.extend(added_entries);
+                    self.hashes.extend(added_hashes);
                 }
                 Ok(AddEntries::Unprocessable)
             }
             Ingest::NeedMore => {
-                self.persist_entries_from(header.upload_start)?;
+                persist_staged_entries(&self.dir, &staged)?;
+                let (added_entries, added_hashes) = staged.into_parts();
+                self.entries.extend(added_entries);
+                self.hashes.extend(added_hashes);
                 let next_entry = self.entry_count()?;
                 Ok(AddEntries::Accepted(self.mirror_info(
                     header.upload_end,
@@ -697,7 +711,31 @@ impl Mirror {
                     &target.note,
                 )))
             }
-            Ingest::Complete => self.finish_upload(&header, &target),
+            Ingest::Complete => {
+                let count = u64_len(staged.len())?;
+                if count < header.upload_end || header.upload_end < self.mirror_size {
+                    let pending_size = self.pending.as_ref().map(|pending| pending.size);
+                    let note = self
+                        .pending
+                        .as_ref()
+                        .map(|pending| pending.note.clone())
+                        .unwrap_or_else(|| target.note.clone());
+                    return Ok(AddEntries::Conflict(self.mirror_info(
+                        pending_size.unwrap_or(header.upload_end),
+                        count,
+                        &note,
+                    )));
+                }
+                let root = tree_hash(header.upload_end, &staged)?;
+                if root != target.hash {
+                    return Ok(AddEntries::Unprocessable);
+                }
+                persist_staged_entries(&self.dir, &staged)?;
+                let (added_entries, added_hashes) = staged.into_parts();
+                self.entries.extend(added_entries);
+                self.hashes.extend(added_hashes);
+                self.finish_upload(header.upload_end, &target)
+            }
         }
     }
 
@@ -747,109 +785,12 @@ impl Mirror {
         )))
     }
 
-    fn ingest(
-        &mut self,
-        reader: &mut Cursor<&[u8]>,
-        header: &AddEntriesRequestHeader,
-        target: &Known,
-        body_len: u64,
-    ) -> Result<Ingest, MirrorError> {
-        let mut parsed = Vec::new();
-        let mut saw_range = false;
-        let mut completed_ranges = true;
-        for (start, end) in package_ranges_of(header.upload_start, header.upload_end) {
-            saw_range = true;
-            let count = end - start;
-            match EntryPackage::read_from(&mut *reader, count) {
-                Ok(package) => parsed.push((start, end, package)),
-                Err(_) => {
-                    completed_ranges = false;
-                    break;
-                }
-            }
-        }
-        if !saw_range && header.upload_start != header.upload_end {
-            return Ok(Ingest::BadRequest);
-        }
-        if completed_ranges && reader.position() != body_len {
-            return Ok(Ingest::BadRequest);
-        }
-        if !completed_ranges && parsed.is_empty() {
-            return Ok(Ingest::BadRequest);
-        }
-        let mut saved = false;
-        for (start, end, package) in parsed {
-            if tree::verify_package(
-                &self.entries,
-                start,
-                end,
-                &package,
-                target.size,
-                target.hash,
-            )
-            .is_err()
-            {
-                return Ok(Ingest::Rejected { saved });
-            }
-            self.append_package(start, &package)?;
-            saved = true;
-        }
-        if completed_ranges {
-            Ok(Ingest::Complete)
-        } else {
-            Ok(Ingest::NeedMore)
-        }
-    }
-
-    fn append_package(&mut self, start: u64, package: &EntryPackage) -> Result<(), MirrorError> {
-        let start_index = usize::try_from(start).map_err(|_| MirrorError::Corrupt("index"))?;
-        if start_index > self.entries.len() {
-            return Err(MirrorError::Corrupt("entry gap"));
-        }
-        let overlap = self.entries.len() - start_index;
-        if overlap > package.entries.len()
-            || package.entries[..overlap] != self.entries[start_index..]
-        {
-            return Err(MirrorError::Corrupt("stored entry mismatch"));
-        }
-        for (offset, entry) in package.entries.iter().enumerate().skip(overlap) {
-            let index = start + u64_len(offset)?;
-            tree::absorb(&mut self.hashes, index, entry)?;
-            self.entries.push(entry.clone());
-        }
-        Ok(())
-    }
-
     fn finish_upload(
         &mut self,
-        header: &AddEntriesRequestHeader,
+        upload_end: u64,
         target: &Known,
     ) -> Result<AddEntries, MirrorError> {
-        let count = self.entry_count()?;
-        if count < header.upload_end || header.upload_end < self.mirror_size {
-            let pending_size = self.pending.as_ref().map(|pending| pending.size);
-            let note = self
-                .pending
-                .as_ref()
-                .map(|pending| pending.note.clone())
-                .unwrap_or_else(|| target.note.clone());
-            return Ok(AddEntries::Conflict(self.mirror_info(
-                pending_size.unwrap_or(header.upload_end),
-                count,
-                &note,
-            )));
-        }
-        self.persist_entries_from(header.upload_start)?;
-        let root = tree_hash(
-            header.upload_end,
-            &MapReader {
-                hashes: &self.hashes,
-            },
-        )?;
-        if root != target.hash {
-            return Ok(AddEntries::Unprocessable);
-        }
-        self.write_hash_tiles(self.mirror_size, header.upload_end)?;
+        self.write_hash_tiles(self.mirror_size, upload_end)?;
         let lines = self.sign_and_publish(target)?;
         Ok(AddEntries::Signed(lines))
     }
@@ -982,24 +923,6 @@ impl Mirror {
         (known.size == upload_end && known.size >= self.mirror_size).then_some(known)
     }
 
-    fn persist_entries_from(&self, from: u64) -> Result<(), MirrorError> {
-        let count = self.entry_count()?;
-        let full = u64::from(TlogTile::FULL_WIDTH);
-        let mut index = from / full * full;
-        while index < count {
-            let tile_index = index / full;
-            let window_end = index.saturating_add(full).min(count);
-            let start = usize::try_from(index).map_err(|_| MirrorError::Corrupt("index"))?;
-            let end = usize::try_from(window_end).map_err(|_| MirrorError::Corrupt("index"))?;
-            let width = u32::try_from(end - start).map_err(|_| MirrorError::Corrupt("width"))?;
-            let bytes = crate::durable::encode_bundle(&self.entries[start..end])?;
-            let path = bundle_file(tile_index, width);
-            write_durably(&self.dir.join(path), &bytes)?;
-            index = window_end;
-        }
-        write_frontier(&self.dir, count)
-    }
-
     fn write_hash_tiles(&self, old_size: u64, new_size: u64) -> Result<(), MirrorError> {
         let reader = MapReader {
             hashes: &self.hashes,
@@ -1072,6 +995,167 @@ impl Mirror {
     fn mirror_list(&self) -> VerifierList {
         VerifierList::new(vec![Box::new(self.signer.verifier())])
     }
+}
+
+/// Uncommitted entries and tree hashes staged during a single `add-entries`
+/// request so a failed disk write never advances in-memory state ahead of
+/// durable storage.
+struct StagedEntries<'a> {
+    base: &'a [Vec<u8>],
+    added: Vec<Vec<u8>>,
+    base_hashes: &'a HashMap<u64, Hash>,
+    added_hashes: HashMap<u64, Hash>,
+}
+
+impl<'a> StagedEntries<'a> {
+    fn new(base: &'a [Vec<u8>], base_hashes: &'a HashMap<u64, Hash>) -> Self {
+        Self {
+            base,
+            added: Vec::new(),
+            base_hashes,
+            added_hashes: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.base.len() + self.added.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&[u8]> {
+        if index < self.base.len() {
+            self.base.get(index).map(Vec::as_slice)
+        } else {
+            self.added.get(index - self.base.len()).map(Vec::as_slice)
+        }
+    }
+
+    fn absorb(&mut self, index: u64, entry: &[u8]) -> Result<(), TlogError> {
+        let fresh = stored_hashes_for_record_hash(index, record_hash(entry), self)?;
+        let start = stored_hash_index(0, index);
+        for (at, hash) in (start..).zip(fresh) {
+            self.added_hashes.insert(at, hash);
+        }
+        Ok(())
+    }
+
+    fn append_package(&mut self, start: u64, package: &EntryPackage) -> Result<(), MirrorError> {
+        let start_index = usize::try_from(start).map_err(|_| MirrorError::Corrupt("index"))?;
+        if start_index > self.len() {
+            return Err(MirrorError::Corrupt("entry gap"));
+        }
+        let overlap = (self.len() - start_index).min(package.entries.len());
+        for (offset, entry) in package.entries.iter().enumerate().take(overlap) {
+            if self.get(start_index + offset) != Some(entry.as_slice()) {
+                return Err(MirrorError::Corrupt("stored entry mismatch"));
+            }
+        }
+        for (offset, entry) in package.entries.iter().enumerate().skip(overlap) {
+            let index = start + u64_len(offset)?;
+            self.absorb(index, entry)?;
+            self.added.push(entry.clone());
+        }
+        Ok(())
+    }
+
+    fn into_parts(self) -> (Vec<Vec<u8>>, HashMap<u64, Hash>) {
+        (self.added, self.added_hashes)
+    }
+}
+
+impl HashReader for StagedEntries<'_> {
+    fn read_hashes(&self, indexes: &[u64]) -> Result<Vec<Hash>, TlogError> {
+        indexes
+            .iter()
+            .map(|index| {
+                self.added_hashes
+                    .get(index)
+                    .or_else(|| self.base_hashes.get(index))
+                    .copied()
+                    .ok_or(TlogError::IndexesNotInTree)
+            })
+            .collect()
+    }
+}
+
+fn ingest(
+    reader: &mut Cursor<&[u8]>,
+    header: &AddEntriesRequestHeader,
+    target: &Known,
+    body_len: u64,
+    staged: &mut StagedEntries<'_>,
+) -> Result<Ingest, MirrorError> {
+    let mut parsed = Vec::new();
+    let mut saw_range = false;
+    let mut completed_ranges = true;
+    for (start, end) in package_ranges_of(header.upload_start, header.upload_end) {
+        saw_range = true;
+        let count = end - start;
+        match EntryPackage::read_from(&mut *reader, count) {
+            Ok(package) => parsed.push((start, end, package)),
+            Err(_) => {
+                completed_ranges = false;
+                break;
+            }
+        }
+    }
+    if !saw_range && header.upload_start != header.upload_end {
+        return Ok(Ingest::BadRequest);
+    }
+    if completed_ranges && reader.position() != body_len {
+        return Ok(Ingest::BadRequest);
+    }
+    if !completed_ranges && parsed.is_empty() {
+        return Ok(Ingest::BadRequest);
+    }
+    let mut saved = false;
+    for (start, end, package) in parsed {
+        if tree::verify_package(
+            staged.len(),
+            |idx| staged.get(idx),
+            start,
+            end,
+            &package,
+            target.size,
+            target.hash,
+        )
+        .is_err()
+        {
+            return Ok(Ingest::Rejected { saved });
+        }
+        staged.append_package(start, &package)?;
+        saved = true;
+    }
+    if completed_ranges {
+        Ok(Ingest::Complete)
+    } else {
+        Ok(Ingest::NeedMore)
+    }
+}
+
+fn persist_staged_entries(dir: &Path, staged: &StagedEntries<'_>) -> Result<(), MirrorError> {
+    if staged.added.is_empty() {
+        return Ok(());
+    }
+    let persisted = u64_len(staged.base.len())?;
+    let count = u64_len(staged.len())?;
+    let full = u64::from(TlogTile::FULL_WIDTH);
+    let mut index = persisted / full * full;
+    while index < count {
+        let tile_index = index / full;
+        let window_end = index.saturating_add(full).min(count);
+        let start = usize::try_from(index).map_err(|_| MirrorError::Corrupt("index"))?;
+        let end = usize::try_from(window_end).map_err(|_| MirrorError::Corrupt("index"))?;
+        let width = u32::try_from(end - start).map_err(|_| MirrorError::Corrupt("width"))?;
+        let mut slice = Vec::with_capacity(end - start);
+        for i in start..end {
+            slice.push(staged.get(i).ok_or(MirrorError::Corrupt("index"))?);
+        }
+        let bytes = crate::durable::encode_bundle(slice)?;
+        let path = bundle_file(tile_index, width);
+        write_durably(&dir.join(path), &bytes)?;
+        index = window_end;
+    }
+    write_frontier(dir, count)
 }
 
 fn package_ranges_of(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {

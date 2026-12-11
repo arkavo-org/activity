@@ -526,6 +526,10 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     assert!(!contains_filename_recursive(&public_dir, "ticket.key"));
     assert!(ticket_key_path.exists());
 
+    drop(submit);
+    drop(public_app);
+    drop(handle);
+
     let reopened = MirrorHandle::open(
         &public_dir,
         &ticket_key_path,
@@ -1216,7 +1220,7 @@ fn private_files_refuse_bad_permissions_and_symlinks() {
     let ticket_path = dir.path().join("private/ticket.key");
     let mirror_signer: Arc<dyn Signer> =
         Arc::new(SoftwareSigner::from_key(SignerRole::MirrorCosigner, mirror_key).unwrap());
-    let _handle = MirrorHandle::open(
+    let handle = MirrorHandle::open(
         &public_dir,
         &ticket_path,
         identity.clone(),
@@ -1228,6 +1232,7 @@ fn private_files_refuse_bad_permissions_and_symlinks() {
     let ticket_meta = fs::symlink_metadata(&ticket_path).unwrap();
     assert_eq!(ticket_meta.permissions().mode() & 0o7777, 0o600);
     assert_eq!(ticket_meta.len(), 32);
+    drop(handle);
 
     fs::set_permissions(&ticket_path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
@@ -3252,4 +3257,538 @@ fn load_cert_chain_and_tile_refuse_symlinks() {
     fs::write(&outside, b"secret-bytes").unwrap();
     symlink(&outside, tile_dir.join("000")).unwrap();
     assert!(handle.tile(None, "tile/0/000").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_disk_write_does_not_advance_in_memory_progress_or_sign_missing_bundles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const SIZE: u64 = 513;
+    let keys = test_keys();
+    let origin = keys.identity.log_origin();
+    let (entries, root, hashes) = build_log(SIZE);
+    let reader = MapReader { hashes: &hashes };
+    let text = CheckpointText::new(origin, SIZE, root, &[]).unwrap();
+    let ca_sig = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS, &text);
+    let ca_note = Note::new(&text.to_bytes(), std::slice::from_ref(&ca_sig)).unwrap();
+    let ranges: Vec<_> = package_ranges(0, SIZE).collect();
+    assert_eq!(ranges, vec![(0, 256), (256, 512), (512, 513)]);
+    let packages: Vec<_> = ranges
+        .iter()
+        .map(|&(start, end)| package_for(&entries, SIZE, start, end, &reader))
+        .collect();
+
+    // Case A: Full 513-entry upload fails during disk persistence (mirror.rs:842).
+    // In-memory progress must remain at 0 so a resumed upload cannot sign a checkpoint
+    // with missing entry bundles.
+    {
+        let root_dir = tempfile::tempdir().unwrap();
+        let public_dir = root_dir.path().join("public");
+        let ticket_key = root_dir.path().join("private/ticket.key");
+        let handle = MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            keys.identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        )
+        .unwrap();
+        let submit = handle.submission_router();
+
+        let add_cp = serialize_add_checkpoint_request(0, &[], &ca_note).unwrap();
+        let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Force entry bundle write failure by making public/tile read-only.
+        let tile_dir = public_dir.join("tile");
+        fs::create_dir_all(&tile_dir).unwrap();
+        fs::set_permissions(&tile_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (status, _, _) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(0, SIZE, &[], &packages),
+            ),
+        )
+        .await;
+        fs::set_permissions(&tile_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // In-memory frontier must still reflect disk (0 stored, 0 committed).
+        let gauges = handle.gauges();
+        assert_eq!(gauges.stored_entries, 0);
+        assert_eq!(gauges.committed_tree_size, 0);
+
+        // Attempting to resume at entry 512 must return 409 Conflict with next_entry=0,
+        // NOT sign a 513-entry checkpoint with missing bundles 000 and 001.
+        let (status, _, body) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(512, SIZE, &[], &packages[2..]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let info = MirrorInfo::parse(&body).unwrap();
+        assert_eq!((info.tree_size, info.next_entry), (SIZE, 0));
+
+        // Resuming from 0 persists all bundles, signs the 513-entry checkpoint, and restarts cleanly.
+        let (status, _, _) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(0, SIZE, &info.ticket, &packages),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        drop(submit);
+        drop(handle);
+
+        let reopened = MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            keys.identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(reopened.gauges().committed_tree_size, SIZE);
+        assert_eq!(reopened.gauges().stored_entries, SIZE);
+    }
+
+    // Case B: Partial upload (0..512 -> NeedMore) fails during disk persistence,
+    // followed by a resumed upload at 512..513.
+    {
+        let root_dir = tempfile::tempdir().unwrap();
+        let public_dir = root_dir.path().join("public");
+        let ticket_key = root_dir.path().join("private/ticket.key");
+        let handle = MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            keys.identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        )
+        .unwrap();
+        let submit = handle.submission_router();
+
+        let add_cp = serialize_add_checkpoint_request(0, &[], &ca_note).unwrap();
+        let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let tile_dir = public_dir.join("tile");
+        fs::create_dir_all(&tile_dir).unwrap();
+        fs::set_permissions(&tile_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (status, _, _) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(0, SIZE, &[], &packages[..2]),
+            ),
+        )
+        .await;
+        fs::set_permissions(&tile_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(handle.gauges().stored_entries, 0);
+
+        let (status, _, body) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(512, SIZE, &[], &packages[2..]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let info = MirrorInfo::parse(&body).unwrap();
+        assert_eq!(info.next_entry, 0);
+    }
+
+    // Case C: Bundle writes succeed, but updating `next-entry` fails because public_dir is read-only.
+    {
+        let root_dir = tempfile::tempdir().unwrap();
+        let public_dir = root_dir.path().join("public");
+        let ticket_key = root_dir.path().join("private/ticket.key");
+        let handle = MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            keys.identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        )
+        .unwrap();
+        let submit = handle.submission_router();
+
+        let add_cp = serialize_add_checkpoint_request(0, &[], &ca_note).unwrap();
+        let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Pre-create tile/entries so bundle files can be written while public_dir itself blocks next-entry.tmp.
+        fs::create_dir_all(public_dir.join("tile/entries/002.p")).unwrap();
+        fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (status, _, _) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(0, SIZE, &[], &packages),
+            ),
+        )
+        .await;
+        fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(handle.gauges().stored_entries, 0);
+
+        let (status, _, _) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(0, SIZE, &[], &packages),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        drop(submit);
+        drop(handle);
+        let reopened = MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            keys.identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(reopened.gauges().committed_tree_size, SIZE);
+    }
+
+    // Case D: Valid first package + invalid second package (`Ingest::Rejected { saved: true }`)
+    // fails during disk persistence; in-memory progress must remain at 0.
+    {
+        let root_dir = tempfile::tempdir().unwrap();
+        let public_dir = root_dir.path().join("public");
+        let ticket_key = root_dir.path().join("private/ticket.key");
+        let handle = MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            keys.identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        )
+        .unwrap();
+        let submit = handle.submission_router();
+
+        let add_cp = serialize_add_checkpoint_request(0, &[], &ca_note).unwrap();
+        let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let mut bad_second = packages[1].clone();
+        bad_second.entries[0][0] ^= 0x01;
+
+        let tile_dir = public_dir.join("tile");
+        fs::create_dir_all(&tile_dir).unwrap();
+        fs::set_permissions(&tile_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (status, _, _) = send(
+            &submit,
+            post(
+                "/mtc/mirror/add-entries",
+                Some("application/octet-stream"),
+                upload_for(0, SIZE, &[], &[packages[0].clone(), bad_second]),
+            ),
+        )
+        .await;
+        fs::set_permissions(&tile_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(handle.gauges().stored_entries, 0);
+    }
+}
+
+#[tokio::test]
+async fn second_mirror_instance_cannot_open_same_directory_or_rollback_checkpoint() {
+    let keys = test_keys();
+    let root_dir = tempfile::tempdir().unwrap();
+    let public_dir = root_dir.path().join("public");
+    let ticket_key = root_dir.path().join("private/ticket.key");
+    let other_ticket_key = root_dir.path().join("private2/ticket.key");
+
+    let handle1 = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        keys.identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+
+    // A second open on the same directory must fail closed with MirrorError::Locked.
+    assert!(
+        matches!(
+            MirrorHandle::open(
+                &public_dir,
+                &ticket_key,
+                keys.identity.clone(),
+                Arc::clone(&keys.mirror_signer),
+                vec![keys.ca_key.public_key().clone()],
+                None,
+            ),
+            Err(MirrorError::Locked)
+        ),
+        "second mirror instance must not open the same directory"
+    );
+    assert!(
+        matches!(
+            MirrorHandle::open(
+                &public_dir,
+                &other_ticket_key,
+                keys.identity.clone(),
+                Arc::clone(&keys.mirror_signer),
+                vec![keys.ca_key.public_key().clone()],
+                None,
+            ),
+            Err(MirrorError::Locked)
+        ),
+        "second mirror instance with a different ticket key must not open the same directory"
+    );
+
+    // Symlink alias to the same directory must also be refused with MirrorError::Locked.
+    #[cfg(unix)]
+    {
+        let alias = root_dir.path().join("public-alias");
+        std::os::unix::fs::symlink(&public_dir, &alias).unwrap();
+        assert!(
+            matches!(
+                MirrorHandle::open(
+                    &alias,
+                    &ticket_key,
+                    keys.identity.clone(),
+                    Arc::clone(&keys.mirror_signer),
+                    vec![keys.ca_key.public_key().clone()],
+                    None,
+                ),
+                Err(MirrorError::Locked)
+            ),
+            "second mirror instance via symlink alias must not open the same directory"
+        );
+    }
+
+    // Commit size 2 through handle1, keep only its router alive, verify lock is still held.
+    let (entries, _, hashes) = build_log(2);
+    let submit1 = handle1.submission_router();
+    push_tree_with_ca(
+        &submit1,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        2,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    drop(handle1);
+    assert!(
+        matches!(
+            MirrorHandle::open(
+                &public_dir,
+                &ticket_key,
+                keys.identity.clone(),
+                Arc::clone(&keys.mirror_signer),
+                vec![keys.ca_key.public_key().clone()],
+                None,
+            ),
+            Err(MirrorError::Locked)
+        ),
+        "directory lock must remain held while any cloned handle or router is alive"
+    );
+
+    // Once all handles/routers are dropped, reopening succeeds and preserves committed size 2.
+    drop(submit1);
+    let reopened = MirrorHandle::open(
+        &public_dir,
+        &ticket_key,
+        keys.identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(reopened.gauges().committed_tree_size, 2);
+    drop(reopened);
+
+    // Symlink at mirror.lock must fail closed (O_NOFOLLOW).
+    #[cfg(unix)]
+    {
+        let lock_path = public_dir.join("mirror.lock");
+        let outside = root_dir.path().join("outside-lock");
+        fs::write(&outside, b"").unwrap();
+        fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &lock_path).unwrap();
+        assert!(matches!(
+            MirrorHandle::open(
+                &public_dir,
+                &ticket_key,
+                keys.identity.clone(),
+                Arc::clone(&keys.mirror_signer),
+                vec![keys.ca_key.public_key().clone()],
+                None,
+            ),
+            Err(MirrorError::Io(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn retrying_accepted_upload_spanning_package_boundary_succeeds() {
+    let keys = test_keys();
+    let origin = keys.identity.log_origin();
+    let (entries, _, hashes) = build_log(350);
+    let reader = MapReader { hashes: &hashes };
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let handle = MirrorHandle::open(
+        &root_dir.path().join("public"),
+        &root_dir.path().join("private/ticket.key"),
+        keys.identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+    let submit = handle.submission_router();
+
+    // Commit entries 0..100 first.
+    push_tree_with_ca(
+        &submit,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        100,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+
+    // Advance pending checkpoint to 300.
+    let root_300 = tree_hash(300, &reader).unwrap();
+    let text_300 = CheckpointText::new(origin, 300, root_300, &[]).unwrap();
+    let sig_300 = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS + 10, &text_300);
+    let note_300 = Note::new(&text_300.to_bytes(), &[sig_300]).unwrap();
+    let proof_100_300 = consistency_proof(300, 100, &reader).unwrap();
+    let add_cp_300 = serialize_add_checkpoint_request(100, &proof_100_300, &note_300).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/add-checkpoint", None, add_cp_300),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Upload entries 100..300 (indices 100..=299), spanning package boundary at 256.
+    let ranges_300: Vec<_> = package_ranges(100, 300).collect();
+    assert_eq!(ranges_300, vec![(100, 256), (256, 300)]);
+    let packages_300: Vec<_> = ranges_300
+        .iter()
+        .map(|&(start, end)| package_for(&entries, 300, start, end, &reader))
+        .collect();
+    let body_100_300 = upload_for(100, 300, &[], &packages_300);
+
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            body_100_300.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Retrying the exact already-accepted upload 100..300 must return 200 OK (not 500).
+    let (status, _, retry_body) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            body_100_300,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mirror_sigs = parse_add_checkpoint_response(&retry_body).unwrap();
+    assert_eq!(mirror_sigs.len(), 1);
+    Note::new(note_300.text(), &mirror_sigs)
+        .unwrap()
+        .verify(&VerifierList::new(vec![Box::new(
+            keys.mirror_verifier.clone(),
+        )]))
+        .unwrap();
+
+    // Also verify partial overlap + extension across the package boundary:
+    // pending=350 while next_entry=300, upload 100..350 (excess=200 <= 256).
+    let root_350 = tree_hash(350, &reader).unwrap();
+    let text_350 = CheckpointText::new(origin, 350, root_350, &[]).unwrap();
+    let sig_350 = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS + 20, &text_350);
+    let note_350 = Note::new(&text_350.to_bytes(), &[sig_350]).unwrap();
+    let proof_300_350 = consistency_proof(350, 300, &reader).unwrap();
+    let add_cp_350 = serialize_add_checkpoint_request(300, &proof_300_350, &note_350).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/add-checkpoint", None, add_cp_350),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let ranges_350: Vec<_> = package_ranges(100, 350).collect();
+    assert_eq!(ranges_350, vec![(100, 256), (256, 350)]);
+    let packages_350: Vec<_> = ranges_350
+        .iter()
+        .map(|&(start, end)| package_for(&entries, 350, start, end, &reader))
+        .collect();
+
+    // First send only the first (already-stored) package of 100..350 -> 202 Accepted.
+    let (status, _, info_body) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            upload_for(100, 350, &[], &packages_350[..1]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let info = MirrorInfo::parse(&info_body).unwrap();
+    assert_eq!((info.tree_size, info.next_entry), (350, 300));
+
+    // Then send both packages 100..350 (full overlap in pkg 0, partial overlap + new entries in pkg 1) -> 200 OK.
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            upload_for(100, 350, &info.ticket, &packages_350),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(handle.gauges().committed_tree_size, 350);
+    assert_eq!(handle.gauges().stored_entries, 350);
 }

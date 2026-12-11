@@ -124,7 +124,7 @@ pub fn replay(
         visit_bundle(dir, n, width, |offset, entry| {
             let index = base + u64::from(offset);
             f(index, entry);
-            subtrees.push(leaf_hash(entry)?, |height, hash| {
+            subtrees.push(leaf_hash(entry, origin)?, |height, hash| {
                 if height % u32::from(TlogTile::HEIGHT) == 0 {
                     let level = (height / u32::from(TlogTile::HEIGHT)) as u8;
                     let tile = tiles.entry(level).or_default();

@@ -141,3 +141,37 @@ fn damaged_checkpoints_arent_read_errors() {
     fs::write(&seen, b"\xff").unwrap();
     assert!(follow(dir.path(), &seen).is_err());
 }
+
+#[test]
+fn rejects_entries_belonging_to_another_log() {
+    use activity_core::entry::EntryError;
+    use activity_core::note::sign_checkpoint;
+    use activity_log::read_checkpoint;
+    use tlog_checkpoint::CheckpointText;
+
+    const OTHER_ORIGIN: &str = "activity.arkavo.net/other";
+
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("log");
+    append(&log, 1, "a");
+    let orig_cp = read_checkpoint(&log, ORIGIN, &signer().verifier()).unwrap();
+    let other_signer =
+        MlDsa87NoteSigner::from_seed(KeyName::new(OTHER_ORIGIN.into()).unwrap(), &[8; 32]);
+    let forged_cp =
+        CheckpointText::new(OTHER_ORIGIN, orig_cp.size(), *orig_cp.hash(), &[]).unwrap();
+    let forged_note = sign_checkpoint(&forged_cp, &other_signer).unwrap();
+    fs::write(log.join("checkpoint"), forged_note).unwrap();
+
+    let mut follower = Follower::open(
+        &log,
+        OTHER_ORIGIN,
+        other_signer.verifier(),
+        &dir.path().join("seen"),
+    )
+    .unwrap();
+    let err = poll(&mut follower).unwrap_err();
+    assert!(
+        matches!(err, LogError::Entry(EntryError::WrongOrigin)),
+        "expected WrongOrigin from Follower::poll, got {err:?}"
+    );
+}

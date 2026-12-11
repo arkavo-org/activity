@@ -97,7 +97,7 @@ impl Follower {
                     return Ok(());
                 }
                 f(index, entry);
-                subtrees.push(leaf_hash(entry)?, |_, _| Ok(()))?;
+                subtrees.push(leaf_hash(entry, &self.origin)?, |_, _| Ok(()))?;
                 match &self.earlier {
                     Some(e) if e.size() == subtrees.size() && *e.hash() != subtrees.root() => {
                         Err(LogError::Corrupt("entries were changed"))

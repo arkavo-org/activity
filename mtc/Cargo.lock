@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "activity-mtc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arkavo-aws",
  "aws-lc-rs",
@@ -886,7 +886,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "length_prefixed"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "byteorder",
 ]
@@ -1049,7 +1049,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs11-test-token"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aws-lc-rs",
  "cryptoki-sys",
@@ -1368,7 +1368,7 @@ dependencies = [
 [[package]]
 name = "signed_note"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1510,7 +1510,7 @@ dependencies = [
 [[package]]
 name = "tlog_checkpoint"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1524,7 +1524,7 @@ dependencies = [
 [[package]]
 name = "tlog_core"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "base64",
  "serde",
@@ -1535,7 +1535,7 @@ dependencies = [
 [[package]]
 name = "tlog_cosignature"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "base64",
  "byteorder",
@@ -1551,7 +1551,7 @@ dependencies = [
 [[package]]
 name = "tlog_mirror"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "aes-gcm-siv",
  "base64",
@@ -1564,7 +1564,7 @@ dependencies = [
 [[package]]
 name = "tlog_tiles"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "tlog_core",
 ]
@@ -1572,7 +1572,7 @@ dependencies = [
 [[package]]
 name = "tlog_witness"
 version = "0.4.0"
-source = "git+https://github.com/arkavo-org/azul?rev=6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd#6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd"
+source = "git+https://github.com/arkavo-org/azul?tag=arkavo-v0.4.0-1#585184332269ab4aeea52fc77e6f06b44d6a0700"
 dependencies = [
  "base64",
  "signed_note",

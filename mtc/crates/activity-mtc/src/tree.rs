@@ -41,6 +41,7 @@ pub(crate) fn absorb(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn subtree_hash_of(entries: &[Vec<u8>]) -> Result<Hash, TlogError> {
     let mut hashes = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -55,8 +56,9 @@ pub(crate) fn subtree_hash_of(entries: &[Vec<u8>]) -> Result<Hash, TlogError> {
 ///
 /// The proof covers `[start` rounded down to 256, `end`)`, including any
 /// leaves already stored before `start`.
-pub(crate) fn verify_package(
-    stored: &[Vec<u8>],
+pub(crate) fn verify_package<'a>(
+    stored_len: usize,
+    get_stored: impl Fn(usize) -> Option<&'a [u8]>,
     start: u64,
     end: u64,
     package: &EntryPackage,
@@ -70,12 +72,21 @@ pub(crate) fn verify_package(
     let subtree_start = start / PACKAGE_ALIGNMENT * PACKAGE_ALIGNMENT;
     let prefix_start = usize::try_from(subtree_start).map_err(|_| TlogError::BadMath)?;
     let prefix_end = usize::try_from(start).map_err(|_| TlogError::BadMath)?;
-    if stored.len() < prefix_end {
+    if stored_len < prefix_end {
         return Err(TlogError::InvalidProof);
     }
-    let mut leaves = stored[prefix_start..prefix_end].to_vec();
-    leaves.extend(package.entries.iter().cloned());
-    let subtree_hash = subtree_hash_of(&leaves)?;
+    let mut hashes = HashMap::new();
+    let mut local_index = 0u64;
+    for idx in prefix_start..prefix_end {
+        let entry = get_stored(idx).ok_or(TlogError::InvalidProof)?;
+        absorb(&mut hashes, local_index, entry)?;
+        local_index += 1;
+    }
+    for entry in &package.entries {
+        absorb(&mut hashes, local_index, entry)?;
+        local_index += 1;
+    }
+    let subtree_hash = tree_hash(local_index, &MapReader { hashes: &hashes })?;
     let subtree = Subtree::new(subtree_start, end)?;
     verify_subtree_consistency_proof(
         &package.proof,

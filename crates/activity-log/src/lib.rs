@@ -11,10 +11,10 @@ pub use replay::{read_checkpoint, read_entry, replay};
 pub use tiles::DirTiles;
 pub use writer::LogWriter;
 
-/// Checks an entry's parts and returns the hash that the log stores for it.
-fn leaf_hash(entry: &[u8]) -> Result<tlog_core::Hash, LogError> {
+/// Checks an entry's origin and parts and returns the hash that the log stores for it.
+fn leaf_hash(entry: &[u8], origin: &str) -> Result<tlog_core::Hash, LogError> {
     let entry = activity_core::entry::Entry::decode(entry)?;
-    entry.check_complete()?;
+    entry.check_complete_for(origin)?;
     Ok(tlog_core::record_hash(&entry.leaf()))
 }
 
