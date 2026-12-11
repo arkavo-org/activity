@@ -69,8 +69,12 @@ impl TrustAnchorId {
             return Err(IdentityError::InvalidTrustAnchorId { role });
         }
         let mut ber = Vec::new();
-        for part in text.split('.') {
+        for (index, part) in text.split('.').enumerate() {
             let arc = parse_arc(part).ok_or(IdentityError::InvalidTrustAnchorId { role })?;
+            if index == 0 && arc == 0 {
+                // IANA Private Enterprise Number 0 is reserved.
+                return Err(IdentityError::InvalidTrustAnchorId { role });
+            }
             encode_arc(arc, &mut ber);
             if ber.len() > MAX_TRUST_ANCHOR_LEN {
                 return Err(IdentityError::InvalidTrustAnchorId { role });

@@ -16,7 +16,7 @@
 use crate::EMPTY_LANDMARKS;
 use crate::durable::{
     create_dir_durably, load_entries, load_or_create_ticket_key_at, read_frontier, read_if_present,
-    u64_len, write_durably, write_frontier,
+    read_regular_nofollow, u64_len, write_durably, write_frontier,
 };
 use crate::error::MirrorError;
 use crate::identity::MirrorIdentity;
@@ -30,7 +30,7 @@ use crate::tree::{self, MapReader};
 use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteVerifier, VerifierList};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -363,11 +363,9 @@ impl MirrorHandle {
 
     pub(crate) fn add_checkpoint(&self, body: &[u8]) -> Result<AddCheckpoint, MirrorError> {
         let mut mirror = self.lock();
-        let outcome = mirror.add_checkpoint(body)?;
-        if matches!(outcome, AddCheckpoint::Stored) {
-            self.refresh_snapshot(&mirror);
-        }
-        Ok(outcome)
+        let result = mirror.add_checkpoint(body);
+        self.refresh_snapshot(&mirror);
+        result
     }
 
     pub(crate) fn add_entries(&self, body: &[u8]) -> Result<AddEntries, MirrorError> {
@@ -375,9 +373,9 @@ impl MirrorHandle {
             return Ok(AddEntries::BadRequest);
         }
         let mut mirror = self.lock();
-        let outcome = mirror.add_entries(body)?;
+        let result = mirror.add_entries(body);
         self.refresh_snapshot(&mirror);
-        Ok(outcome)
+        result
     }
 
     pub(crate) fn sign_subtree(&self, body: &[u8]) -> Result<SignSubtree, MirrorError> {
@@ -452,7 +450,7 @@ impl MirrorHandle {
         if path.contains("..") || Tile::from_path(path, false, PathElem::Entries).is_err() {
             return None;
         }
-        fs::read(self.dir.join(path)).ok()
+        read_regular_nofollow(&self.dir.join(path), MAX_ENTRIES_BODY as u64).ok()
     }
 
     fn refresh_snapshot(&self, mirror: &Mirror) {
@@ -681,7 +679,8 @@ impl Mirror {
                 &pending.note,
             )));
         }
-        match self.ingest(&mut cursor, &header, &target)? {
+        let body_len = u64_len(body.len())?;
+        match self.ingest(&mut cursor, &header, &target, body_len)? {
             Ingest::BadRequest => Ok(AddEntries::BadRequest),
             Ingest::Rejected { saved } => {
                 if saved {
@@ -698,12 +697,7 @@ impl Mirror {
                     &target.note,
                 )))
             }
-            Ingest::Complete => {
-                if cursor.position() != u64_len(body.len())? {
-                    return Ok(AddEntries::BadRequest);
-                }
-                self.finish_upload(&header, &target)
-            }
+            Ingest::Complete => self.finish_upload(&header, &target),
         }
     }
 
@@ -755,25 +749,36 @@ impl Mirror {
 
     fn ingest(
         &mut self,
-        reader: &mut dyn Read,
+        reader: &mut Cursor<&[u8]>,
         header: &AddEntriesRequestHeader,
         target: &Known,
+        body_len: u64,
     ) -> Result<Ingest, MirrorError> {
-        let mut saved = false;
+        let mut parsed = Vec::new();
         let mut saw_range = false;
+        let mut completed_ranges = true;
         for (start, end) in package_ranges_of(header.upload_start, header.upload_end) {
             saw_range = true;
             let count = end - start;
-            let package = match EntryPackage::read_from(&mut *reader, count) {
-                Ok(package) => package,
+            match EntryPackage::read_from(&mut *reader, count) {
+                Ok(package) => parsed.push((start, end, package)),
                 Err(_) => {
-                    return Ok(if saved {
-                        Ingest::NeedMore
-                    } else {
-                        Ingest::BadRequest
-                    });
+                    completed_ranges = false;
+                    break;
                 }
-            };
+            }
+        }
+        if !saw_range && header.upload_start != header.upload_end {
+            return Ok(Ingest::BadRequest);
+        }
+        if completed_ranges && reader.position() != body_len {
+            return Ok(Ingest::BadRequest);
+        }
+        if !completed_ranges && parsed.is_empty() {
+            return Ok(Ingest::BadRequest);
+        }
+        let mut saved = false;
+        for (start, end, package) in parsed {
             if tree::verify_package(
                 &self.entries,
                 start,
@@ -789,10 +794,10 @@ impl Mirror {
             self.append_package(start, &package)?;
             saved = true;
         }
-        if saw_range || header.upload_start == header.upload_end {
+        if completed_ranges {
             Ok(Ingest::Complete)
         } else {
-            Ok(Ingest::BadRequest)
+            Ok(Ingest::NeedMore)
         }
     }
 

@@ -302,7 +302,14 @@ impl LandmarkDocument {
         if next.latest_landmark < prev.latest_landmark {
             return Err(LandmarksTransitionError::Rollback);
         }
-        if next.latest_landmark == prev.latest_landmark && next.entries.len() > prev.entries.len() {
+        let (Some(prev_oldest), Some(next_oldest)) = (prev.entries.last(), next.entries.last())
+        else {
+            return Err(LandmarksTransitionError::Equivocation);
+        };
+        // Pruned/expired landmarks must never be re-introduced in any later
+        // document (whether `latest_landmark` stayed the same or advanced),
+        // preventing tail-regrowth equivocation.
+        if next_oldest.number < prev_oldest.number {
             return Err(LandmarksTransitionError::Equivocation);
         }
 
@@ -321,16 +328,12 @@ impl LandmarkDocument {
 
         // If `next` advanced far enough that its oldest entry is strictly newer
         // than `prev.latest_landmark`, ensure monotonic growth from `prev`'s tip.
-        if !had_overlap {
-            let Some(next_oldest) = next.entries.last() else {
-                return Err(LandmarksTransitionError::Equivocation);
-            };
-            if next_oldest.number <= prev.latest_landmark
+        if !had_overlap
+            && (next_oldest.number <= prev.latest_landmark
                 || next_oldest.tree_size <= prev.latest_tree_size()
-                || next_oldest.expiry < prev.latest_expiry()
-            {
-                return Err(LandmarksTransitionError::Equivocation);
-            }
+                || next_oldest.expiry < prev.latest_expiry())
+        {
+            return Err(LandmarksTransitionError::Equivocation);
         }
         Ok(())
     }

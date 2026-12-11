@@ -9,7 +9,7 @@
 use crate::error::MirrorError;
 use crate::keys::{KeyError, read_private_bytes};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read as _, Write};
 use std::path::{Component, Path, PathBuf};
 use tlog_tiles::{PathElem, TlogTile};
 use zeroize::Zeroizing;
@@ -69,6 +69,35 @@ pub(crate) fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, MirrorErro
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Reads a regular non-symlink file with a hard byte cap (`O_NOFOLLOW | O_NONBLOCK` on Unix).
+pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let mut out = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok(out)
 }
 
 pub(crate) fn encode_bundle(entries: &[Vec<u8>]) -> Result<Vec<u8>, MirrorError> {

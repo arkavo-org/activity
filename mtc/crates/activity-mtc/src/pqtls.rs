@@ -5,8 +5,7 @@
 //! - Key exchange: `X25519MLKEM768` and `MLKEM1024` only (no classical fallback).
 //! - Server and mTLS client authentication: ML-DSA-44/65/87 (PKCS#8) only.
 
-use std::fs::File;
-use std::io::{self, ErrorKind, Read as _};
+use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,6 +18,7 @@ use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
 
+use crate::durable::read_regular_nofollow;
 use crate::keys::{
     KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, extract_cert_spki_der, read_private_bytes,
 };
@@ -110,20 +110,12 @@ pub fn pq_provider() -> CryptoProvider {
     }
 }
 
-/// Reads all PEM `CERTIFICATE` blocks from `path` with a strict size cap.
+/// Reads all PEM `CERTIFICATE` blocks from `path` with `O_NOFOLLOW` and a strict size cap.
 ///
 /// # Errors
-/// Fails on I/O, oversized file, invalid PEM, or empty certificate list.
+/// Fails on I/O, symlink/non-regular file, oversized file, invalid PEM, or empty certificate list.
 pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
-    let mut cert_pem = Vec::new();
-    File::open(path)?
-        .take(MAX_TLS_CERT_PEM_BYTES.saturating_add(1))
-        .read_to_end(&mut cert_pem)?;
-    if cert_pem.len() as u64 > MAX_TLS_CERT_PEM_BYTES {
-        return Err(
-            io::Error::new(ErrorKind::InvalidData, "tls certificate file too large").into(),
-        );
-    }
+    let cert_pem = read_regular_nofollow(path, MAX_TLS_CERT_PEM_BYTES)?;
     let certs = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
@@ -131,6 +123,19 @@ pub fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsE
         return Err(io::Error::new(ErrorKind::InvalidData, "tls certificate").into());
     }
     Ok(certs)
+}
+
+/// Extracts SPKI DER bytes from every PEM certificate in `path` (enforcing `O_NOFOLLOW` and size cap).
+///
+/// # Errors
+/// Fails if the file cannot be read, contains invalid PEM, or any certificate has an invalid SPKI.
+pub fn load_cert_chain_spkis(path: &Path) -> Result<Vec<Vec<u8>>, TlsError> {
+    let certs = load_cert_chain(path)?;
+    let mut spkis = Vec::with_capacity(certs.len());
+    for cert in certs {
+        spkis.push(extract_cert_spki_der(cert.as_ref())?);
+    }
+    Ok(spkis)
 }
 
 /// Builds a [`RootCertStore`] from PEM certificates at `path`.
@@ -163,10 +168,13 @@ pub fn load_server_tls(
     client_auth_root: Option<&Path>,
 ) -> Result<(Arc<ServerConfig>, Vec<u8>), TlsError> {
     if CryptoProvider::get_default().is_none() {
-        let _ = aws_lc_rs::default_provider().install_default();
+        let _ = pq_provider().install_default();
     }
     let certs = load_cert_chain(cert_path)?;
-    let leaf_spki = extract_cert_spki_der(certs[0].as_ref())?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "tls certificate"))?;
+    let leaf_spki = extract_cert_spki_der(leaf.as_ref())?;
 
     // Enforce strict 0600 + O_NOFOLLOW + O_NONBLOCK on the TLS private key.
     let key_pem = read_private_bytes(key_path, MAX_PRIVATE_KEY_FILE_BYTES)?;

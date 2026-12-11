@@ -25,4 +25,4 @@ jobs:
           tool: cargo-deny
       # The policy is in deny.toml.
       - run: cargo deny --locked check
-      - run: cargo deny --manifest-path mtc/Cargo.toml --locked check --config deny.toml
+      - run: cargo deny --manifest-path mtc/Cargo.toml --locked check

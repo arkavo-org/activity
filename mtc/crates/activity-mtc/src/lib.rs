@@ -43,7 +43,7 @@ pub use metrics::{MirrorGaugeSnapshot, MirrorMetrics, PROMETHEUS_CONTENT_TYPE};
 pub use mirror::MirrorHandle;
 pub use pqtls::{
     MAX_TLS_CERT_PEM_BYTES, TlsError, build_client_config, build_server_config, load_cert_chain,
-    load_root_store, load_server_tls, pq_provider,
+    load_cert_chain_spkis, load_root_store, load_server_tls, pq_provider,
 };
 pub use signer::{
     KmsEnvelopeConfig, MockPkcs11Session, Pkcs11Config, Pkcs11Session, Pkcs11Signer, Signer,

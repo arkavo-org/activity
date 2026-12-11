@@ -50,6 +50,7 @@ libc.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
 ml-dsa.workspace = true
 tempfile.workspace = true
 

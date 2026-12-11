@@ -17,8 +17,8 @@ use activity_mtc::{
     IdentityError, KeyError, KmsEnvelopeConfig, MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS,
     MAX_SUBMIT_CONNECTIONS, MirrorError, MirrorFileConfig, MirrorHandle, MirrorIdentity,
     MlDsaLevel, MlDsaPublicKey, Pkcs11Config, SignerBackend, SignerConfig, SignerError, SignerRole,
-    TlsError, check_private_dir_permissions, ensure_path_outside_dir, load_server_tls, open_signer,
-    require_distinct_spkis, serve_http_until, serve_tls_until,
+    TlsError, check_private_dir_permissions, ensure_path_outside_dir, load_cert_chain_spkis,
+    load_server_tls, open_signer, require_distinct_spkis, serve_http_until, serve_tls_until,
 };
 use clap::Parser;
 use rustls::ServerConfig;
@@ -33,7 +33,11 @@ use tracing_subscriber::EnvFilter;
 
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8701);
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 15;
+const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 3600;
+const PRIMARY_RUNTIME_MAX_BLOCKING_THREADS: usize = 32;
 const PUBLIC_RUNTIME_WORKERS: usize = 2;
+const PUBLIC_RUNTIME_MAX_BLOCKING_THREADS: usize = 16;
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
@@ -268,6 +272,7 @@ struct OpenedRuntime {
     handle: MirrorHandle,
     listen: SocketAddr,
     submit_tls: Option<Arc<ServerConfig>>,
+    submit_mtls: bool,
     public_listener: Option<OpenedPublicListener>,
     admin_listen: Option<SocketAddr>,
     shutdown_timeout: Duration,
@@ -306,9 +311,12 @@ fn run(args: Args) -> Result<(), StartupError> {
     let opened = open_runtime(&resolved)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(PRIMARY_RUNTIME_MAX_BLOCKING_THREADS)
         .enable_all()
         .build()?;
-    runtime.block_on(serve_all(opened))
+    let result = runtime.block_on(serve_all(opened));
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    result
 }
 
 fn resolve_config(
@@ -335,16 +343,23 @@ fn resolve_config(
         .or(file_cfg.allow_documentation_pen)
         .unwrap_or(false);
 
-    let ca_id = args
+    let ca_id_opt = args
         .ca_trust_anchor_id
         .as_deref()
-        .or(file_cfg.ca_trust_anchor_id.as_deref())
-        .unwrap_or(DEFAULT_CA_TRUST_ANCHOR_ID);
-    let mirror_id = args
+        .or(file_cfg.ca_trust_anchor_id.as_deref());
+    let mirror_id_opt = args
         .mirror_trust_anchor_id
         .as_deref()
-        .or(file_cfg.mirror_trust_anchor_id.as_deref())
-        .unwrap_or(DEFAULT_MIRROR_TRUST_ANCHOR_ID);
+        .or(file_cfg.mirror_trust_anchor_id.as_deref());
+    let (ca_id, mirror_id) = match (ca_id_opt, mirror_id_opt) {
+        (Some(ca), Some(mirror)) => (ca, mirror),
+        (None, None) => (DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_MIRROR_TRUST_ANCHOR_ID),
+        _ => {
+            return Err(StartupError::Validation(
+                "--ca-trust-anchor-id and --mirror-trust-anchor-id must be set together",
+            ));
+        }
+    };
     let log_number = args
         .log_number
         .or(file_cfg.log_number)
@@ -367,9 +382,9 @@ fn resolve_config(
         .shutdown_timeout_secs
         .or(file_cfg.shutdown_timeout_secs)
         .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT_SECS);
-    if shutdown_timeout_secs == 0 {
+    if !(1..=MAX_SHUTDOWN_TIMEOUT_SECS).contains(&shutdown_timeout_secs) {
         return Err(StartupError::Validation(
-            "--shutdown-timeout-secs must be at least 1",
+            "--shutdown-timeout-secs must be between 1 and 3600",
         ));
     }
 
@@ -403,6 +418,11 @@ fn resolve_config(
             ));
         }
     };
+    if !dev_mode && !listen.ip().is_loopback() && submit_tls.is_none() {
+        return Err(StartupError::Validation(
+            "--listen on a non-loopback address requires --submit-cert and --submit-key outside --dev-mode",
+        ));
+    }
 
     let public_cert = args
         .public_cert
@@ -529,7 +549,10 @@ fn resolve_config(
 }
 
 fn same_fixed_socket(a: SocketAddr, b: SocketAddr) -> bool {
-    a.port() != 0 && a == b
+    if a.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified()
 }
 
 fn resolve_ticket_key_path(
@@ -806,9 +829,22 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
         None => None,
     };
 
+    let client_auth_root_spkis: Vec<(String, Vec<u8>)> = match &resolved.submit_tls {
+        Some(paths) => match &paths.client_auth_root {
+            Some(root_path) => load_cert_chain_spkis(root_path)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, spki)| (format!("submit-client-auth-root[{i}]"), spki))
+                .collect(),
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let submit_mtls = !client_auth_root_spkis.is_empty();
+
     // Enforce pairwise SPKI distinctness across all configured identities:
     // mirror cosigner, all CA verifying keys, optional log-operator, submit TLS
-    // leaf, and public TLS leaf.
+    // leaf, mTLS client-auth root(s), and public TLS leaf.
     let mirror_spki = mirror_signer.public_key().spki_der();
     let ca_spkis: Vec<(String, Vec<u8>)> = ca_keys
         .iter()
@@ -817,7 +853,8 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
         .collect();
     let log_op_spki = log_operator_key.as_ref().map(MlDsaPublicKey::spki_der);
 
-    let mut spki_checks: Vec<(&str, &[u8])> = Vec::with_capacity(4 + ca_spkis.len());
+    let mut spki_checks: Vec<(&str, &[u8])> =
+        Vec::with_capacity(4 + ca_spkis.len() + client_auth_root_spkis.len());
     spki_checks.push(("mirror-cosigner", mirror_spki.as_slice()));
     for (label, spki) in &ca_spkis {
         spki_checks.push((label.as_str(), spki.as_slice()));
@@ -827,6 +864,9 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     }
     if let Some((_, leaf_spki)) = &submit_tls_loaded {
         spki_checks.push(("submit-tls-leaf", leaf_spki.as_slice()));
+    }
+    for (label, spki) in &client_auth_root_spkis {
+        spki_checks.push((label.as_str(), spki.as_slice()));
     }
     if let Some((_, Some((_, leaf_spki)))) = &public_loaded {
         spki_checks.push(("public-tls-leaf", leaf_spki.as_slice()));
@@ -846,6 +886,7 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
         handle,
         listen: resolved.listen,
         submit_tls: submit_tls_loaded.map(|(cfg, _)| cfg),
+        submit_mtls,
         public_listener: public_loaded.map(|(addr, tls)| OpenedPublicListener {
             addr,
             tls: tls.map(|(cfg, _)| cfg),
@@ -880,6 +921,9 @@ fn load_log_operator_key(path: &Path) -> Result<MlDsaPublicKey, StartupError> {
 }
 
 async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
+    // Install signal handlers before binding/logging startup so an early
+    // SIGTERM/SIGINT never terminates the process without a graceful drain.
+    let mut signals = ShutdownSignals::install();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let drain_timeout = opened.shutdown_timeout;
 
@@ -909,11 +953,19 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
         None => None,
     };
 
+    if !submit_local_addr.ip().is_loopback() && opened.submit_tls.is_some() && !opened.submit_mtls {
+        tracing::warn!(
+            submit_listen = %submit_local_addr,
+            "submission listener bound to non-loopback address without --submit-client-auth-root mTLS"
+        );
+    }
+
     tracing::info!(
         origin = opened.handle.identity().log_origin(),
         ca_prefix = opened.handle.identity().ca_log_prefix(),
         submit_listen = %submit_local_addr,
         submit_tls = opened.submit_tls.is_some(),
+        submit_mtls = opened.submit_mtls,
         public_listen = public_bound.as_ref().map(|(_, addr, _)| tracing::field::display(addr)),
         admin_listen = admin_bound.as_ref().map(|(_, addr)| tracing::field::display(addr)),
         "activity-mtcd.started"
@@ -927,12 +979,14 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
             let public_router = opened.handle.public_router();
             let mut public_shutdown = shutdown_rx.clone();
             let thread = std::thread::spawn(move || {
-                let result = tokio::runtime::Builder::new_multi_thread()
+                match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(PUBLIC_RUNTIME_WORKERS)
+                    .max_blocking_threads(PUBLIC_RUNTIME_MAX_BLOCKING_THREADS)
                     .enable_all()
                     .build()
-                    .and_then(|rt| {
-                        rt.block_on(async move {
+                {
+                    Ok(rt) => {
+                        let result = rt.block_on(async move {
                             let listener = TcpListener::from_std(std_listener)?;
                             match public_tls {
                                 Some(tls) => {
@@ -957,9 +1011,15 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
                                     .await
                                 }
                             }
-                        })
-                    });
-                let _ = tx.send(result);
+                        });
+                        // Report listener completion before bounded runtime teardown.
+                        let _ = tx.send(result);
+                        rt.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
             });
             (Some(thread), Some(rx))
         }
@@ -1016,13 +1076,17 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
     let mut admin_done = admin_handle.is_none();
 
     tokio::select! {
-        () = shutdown_signal() => {
+        () = signals.recv() => {
             tracing::info!("activity-mtcd.shutdown.signal");
         }
         result = &mut submit_handle => {
             submit_done = true;
             match result {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    fatal_error = Some(StartupError::Validation(
+                        "submission listener exited unexpectedly",
+                    ));
+                }
                 Ok(Err(err)) => fatal_error = Some(err.into()),
                 Err(err) => fatal_error = Some(err.into()),
             }
@@ -1035,7 +1099,11 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
         } => {
             public_done = true;
             match result {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    fatal_error = Some(StartupError::Validation(
+                        "public listener exited unexpectedly",
+                    ));
+                }
                 Ok(Err(err)) => fatal_error = Some(err.into()),
                 Err(_) => fatal_error = Some(StartupError::Validation("public listener stopped")),
             }
@@ -1048,7 +1116,11 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
         } => {
             admin_done = true;
             match result {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    fatal_error = Some(StartupError::Validation(
+                        "admin listener exited unexpectedly",
+                    ));
+                }
                 Ok(Err(err)) => fatal_error = Some(err.into()),
                 Err(err) => fatal_error = Some(err.into()),
             }
@@ -1057,46 +1129,89 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
 
     // Signal all listeners to stop accepting new connections and drain cleanly.
     let _ = shutdown_tx.send(true);
-    let drain_deadline = tokio::time::Instant::now() + drain_timeout + Duration::from_millis(500);
+    let drain_window = drain_timeout.saturating_add(Duration::from_millis(500));
+    let drain_deadline = tokio::time::Instant::now()
+        .checked_add(drain_window)
+        .unwrap_or_else(|| {
+            tokio::time::Instant::now() + Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECS)
+        });
 
-    let submit_drain = async {
-        if !submit_done
-            && tokio::time::timeout_at(drain_deadline, &mut submit_handle)
-                .await
-                .is_err()
-        {
+    let public_stopped = {
+        let submit_drain = async {
+            if !submit_done {
+                match tokio::time::timeout_at(drain_deadline, &mut submit_handle).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(err))) => {
+                        tracing::warn!(error = %err, "submission listener drain error");
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "submission listener task join error");
+                    }
+                    Err(_) => {
+                        submit_handle.abort();
+                        tracing::warn!("submission listener drain timed out");
+                    }
+                }
+            }
+        };
+        let admin_drain = async {
+            if !admin_done && let Some(handle) = admin_handle.as_mut() {
+                match tokio::time::timeout_at(drain_deadline, &mut *handle).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(err))) => {
+                        tracing::warn!(error = %err, "admin listener drain error");
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "admin listener task join error");
+                    }
+                    Err(_) => {
+                        handle.abort();
+                        tracing::warn!("admin listener drain timed out");
+                    }
+                }
+            }
+        };
+        let public_drain = async {
+            if public_done {
+                true
+            } else if let Some(rx) = public_rx.as_mut() {
+                match tokio::time::timeout_at(drain_deadline, rx).await {
+                    Ok(Ok(Ok(()))) => true,
+                    Ok(Ok(Err(err))) => {
+                        tracing::warn!(error = %err, "public listener drain error");
+                        true
+                    }
+                    Ok(Err(_)) => {
+                        tracing::warn!("public listener channel closed during drain");
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                true
+            }
+        };
+
+        let drain_all = async { tokio::join!(submit_drain, admin_drain, public_drain) };
+        tokio::select! {
+            ((), (), stopped) = drain_all => stopped,
+            () = signals.recv() => {
+                tracing::warn!("second shutdown signal received; aborting drain");
+                false
+            }
+        }
+    };
+
+    if !public_stopped {
+        if !submit_done {
             submit_handle.abort();
-            tracing::warn!("submission listener drain timed out");
         }
-    };
-    let admin_drain = async {
-        if !admin_done
-            && let Some(mut handle) = admin_handle
-            && tokio::time::timeout_at(drain_deadline, &mut handle)
-                .await
-                .is_err()
-        {
+        if !admin_done && let Some(handle) = admin_handle.as_ref() {
             handle.abort();
-            tracing::warn!("admin listener drain timed out");
         }
-    };
-    let public_drain = async {
-        if public_done {
-            true
-        } else if let Some(rx) = public_rx {
-            tokio::time::timeout_at(drain_deadline, rx).await.is_ok()
-        } else {
-            true
-        }
-    };
-
-    let ((), (), public_stopped) = tokio::join!(submit_drain, admin_drain, public_drain);
-    if public_stopped {
-        if let Some(thread) = public_thread {
-            let _ = thread.join();
-        }
-    } else {
-        tracing::warn!("public listener drain timed out");
+        tracing::warn!("public listener drain timed out or aborted");
+    } else if let Some(thread) = public_thread {
+        let _ = thread.join();
     }
 
     tracing::info!("activity-mtcd.shutdown.complete");
@@ -1110,32 +1225,66 @@ async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = rx.wait_for(|&stopped| stopped).await;
 }
 
-async fn shutdown_signal() {
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(sig) => Some(sig),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to install SIGTERM handler");
-                None
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                match sigterm.as_mut() {
-                    Some(sig) => {
-                        let _ = sig.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigterm = match signal(SignalKind::terminate()) {
+                Ok(sig) => Some(sig),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to install SIGTERM handler");
+                    None
                 }
-            } => {}
+            };
+            let sigint = match signal(SignalKind::interrupt()) {
+                Ok(sig) => Some(sig),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to install SIGINT handler");
+                    None
+                }
+            };
+            Self { sigterm, sigint }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = async {
+                    match self.sigterm.as_mut() {
+                        Some(sig) => {
+                            let _ = sig.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+                _ = async {
+                    match self.sigint.as_mut() {
+                        Some(sig) => {
+                            let _ = sig.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
@@ -1265,7 +1414,8 @@ mod tests {
         assert!(resolve_config(&non_loopback, &MirrorFileConfig::default()).is_err());
 
         // Explicit --allow-software-signer-in-production (and visible alias
-        // --allow-local-signer-in-production) permits software signer on non-loopback.
+        // --allow-local-signer-in-production) permits software signer on non-loopback
+        // when submission TLS is configured.
         for opt_flag in [
             "--allow-software-signer-in-production",
             "--allow-local-signer-in-production",
@@ -1286,6 +1436,10 @@ mod tests {
                 "/tmp/mtcd-public/ca.spki.pem",
                 "--listen",
                 "0.0.0.0:8701",
+                "--submit-cert",
+                "/tmp/mtcd-public/submit.cert.pem",
+                "--submit-key",
+                "/tmp/mtcd-private/submit.key.pem",
                 opt_flag,
             ])
             .unwrap();
@@ -1302,6 +1456,8 @@ mirror_trust_anchor_id = "54321.1002"
 mirror_key = "/tmp/mtcd-private/mirror.pem"
 ca_public_keys = ["/tmp/mtcd-public/ca.spki.pem"]
 listen = "0.0.0.0:8701"
+submit_cert = "/tmp/mtcd-public/submit.cert.pem"
+submit_key = "/tmp/mtcd-private/submit.key.pem"
 allow_local_signer_in_production = true
 "#,
         )
@@ -1500,6 +1656,16 @@ dev_mode = true
         write_spki_pem(&ca_b_path, ca_b.public_key());
         write_spki_pem(&log_op_path, log_op.public_key());
 
+        let submit_tls_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+        let submit_key_path = private_dir.join("submit.key.pem");
+        let submit_cert_path = dir.path().join("submit.cert.pem");
+        write_private_file(
+            &submit_key_path,
+            submit_tls_key.to_pkcs8_pem().unwrap().as_bytes(),
+        )
+        .unwrap();
+        write_minimal_self_signed_ml_dsa_cert_pem(&submit_cert_path, &submit_tls_key);
+
         let toml_local_pass = format!(
             r#"
 dir = "{}"
@@ -1510,6 +1676,8 @@ mirror_signer_backend = "kms-envelope"
 ca_public_keys = ["{}", "{}"]
 log_operator_spki = "{}"
 listen = "0.0.0.0:8701"
+submit_cert = "{}"
+submit_key = "{}"
 
 [mirror_signer_envelope]
 envelope_path = "{}"
@@ -1520,6 +1688,8 @@ passphrase_file = "{}"
             ca_a_path.display(),
             ca_b_path.display(),
             log_op_path.display(),
+            submit_cert_path.display(),
+            submit_key_path.display(),
             env_path.display(),
             pass_path.display(),
         );
@@ -1568,11 +1738,13 @@ mirror_signer_backend = "kms-envelope"
 ca_public_keys = ["{}", "{}"]
 log_operator_spki = "{}"
 listen = "0.0.0.0:8701"
+submit_cert = "{}"
+submit_key = "{}"
 
 [mirror_signer_envelope]
 envelope_path = "{}"
 kms_command = "/bin/sh"
-kms_args = ["-c", "printf '%s' '{}'"]
+kms_args = ["-c", "cat >/dev/null && printf '%s' '{}'"]
 kms_base64_output = true
 "#,
                 public_dir.display(),
@@ -1580,6 +1752,8 @@ kms_base64_output = true
                 ca_a_path.display(),
                 ca_b_path.display(),
                 log_op_path.display(),
+                submit_cert_path.display(),
+                submit_key_path.display(),
                 kms_env_path.display(),
                 dek_b64,
             );
@@ -2071,5 +2245,232 @@ kms_base64_output = true
                 )))
             ));
         }
+    }
+
+    #[test]
+    fn review_regressions_daemon_config_and_spki_hardening() {
+        let dir = tempfile::tempdir().unwrap();
+        let public_dir = dir.path().join("public");
+        let private_dir = dir.path().join("private");
+        create_private_dir(&private_dir);
+
+        let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+        let ca_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+        let submit_tls_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+        let mirror_path = private_dir.join("mirror.key.pem");
+        let ca_path = dir.path().join("ca.spki.pem");
+        let submit_key_path = private_dir.join("submit.key.pem");
+        let submit_cert_path = dir.path().join("submit.cert.pem");
+        let shared_root_cert_path = dir.path().join("shared-root.cert.pem");
+        write_private_file(&mirror_path, mirror_key.to_pkcs8_pem().unwrap().as_bytes()).unwrap();
+        write_spki_pem(&ca_path, ca_key.public_key());
+        write_private_file(
+            &submit_key_path,
+            submit_tls_key.to_pkcs8_pem().unwrap().as_bytes(),
+        )
+        .unwrap();
+        write_minimal_self_signed_ml_dsa_cert_pem(&submit_cert_path, &submit_tls_key);
+        // Client-auth root reusing the mirror cosigner key must be rejected.
+        write_minimal_self_signed_ml_dsa_cert_pem(&shared_root_cert_path, &mirror_key);
+
+        // 1. Non-loopback plaintext submission listener refused outside --dev-mode.
+        let args = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_path.to_str().unwrap(),
+            "--allow-software-signer-in-production",
+            "--listen",
+            "0.0.0.0:8701",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_config(&args, &MirrorFileConfig::default()),
+            Err(StartupError::Validation(msg)) if msg.contains("non-loopback")
+        ));
+
+        // 2. Excessively large --shutdown-timeout-secs refused (no Instant overflow panic).
+        let args_huge_timeout = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_path.to_str().unwrap(),
+            "--dev-mode",
+            "--shutdown-timeout-secs",
+            "18446744073709551615",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_config(&args_huge_timeout, &MirrorFileConfig::default()),
+            Err(StartupError::Validation(msg)) if msg.contains("3600")
+        ));
+
+        // 3. Wildcard vs loopback socket collision refused.
+        let args_wildcard_collision = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_path.to_str().unwrap(),
+            "--allow-software-signer-in-production",
+            "--listen",
+            "0.0.0.0:8701",
+            "--submit-cert",
+            submit_cert_path.to_str().unwrap(),
+            "--submit-key",
+            submit_key_path.to_str().unwrap(),
+            "--admin-listen",
+            "127.0.0.1:8701",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_config(&args_wildcard_collision, &MirrorFileConfig::default()),
+            Err(StartupError::Validation(msg)) if msg.contains("distinct")
+        ));
+
+        // 4. --log-number 0 refused.
+        let args_log_zero = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_path.to_str().unwrap(),
+            "--log-number",
+            "0",
+            "--dev-mode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_config(&args_log_zero, &MirrorFileConfig::default()),
+            Err(StartupError::Identity(IdentityError::InvalidLogNumber(0)))
+        ));
+
+        // 5. Partial TAID specification (only CA ID without mirror ID) refused cleanly.
+        let args_partial_taid = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_path.to_str().unwrap(),
+            "--dev-mode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_config(&args_partial_taid, &MirrorFileConfig::default()),
+            Err(StartupError::Validation(msg)) if msg.contains("set together")
+        ));
+
+        // 6. --submit-client-auth-root without --submit-cert/--submit-key refused.
+        let args_orphan_mtls = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_path.to_str().unwrap(),
+            "--submit-client-auth-root",
+            shared_root_cert_path.to_str().unwrap(),
+            "--dev-mode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve_config(&args_orphan_mtls, &MirrorFileConfig::default()),
+            Err(StartupError::Validation(msg)) if msg.contains("--submit-client-auth-root")
+        ));
+
+        // 7. TOML vs CLI precedence for TAIDs and allow_documentation_pen.
+        let file_cfg = MirrorFileConfig {
+            dir: Some(public_dir.clone()),
+            private_state_dir: Some(private_dir.clone()),
+            ca_trust_anchor_id: Some("32473.1001".to_owned()),
+            mirror_trust_anchor_id: Some("32473.1002".to_owned()),
+            allow_documentation_pen: Some(true),
+            mirror_key: Some(mirror_path.clone()),
+            ca_public_keys: Some(vec![ca_path.clone()]),
+            allow_software_signer_in_production: Some(true),
+            ..MirrorFileConfig::default()
+        };
+        let args_override_pen_false =
+            Args::try_parse_from(["activity-mtcd", "--allow-documentation-pen=false"]).unwrap();
+        assert!(matches!(
+            resolve_config(&args_override_pen_false, &file_cfg),
+            Err(StartupError::Identity(
+                IdentityError::DocumentationPenDisallowed
+            ))
+        ));
+        let args_override_taid = Args::try_parse_from([
+            "activity-mtcd",
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--allow-documentation-pen=false",
+        ])
+        .unwrap();
+        let resolved_override = resolve_config(&args_override_taid, &file_cfg).unwrap();
+        assert_eq!(resolved_override.identity.ca_id_dotted(), "54321.1001");
+        assert_eq!(resolved_override.identity.mirror_id_dotted(), "54321.1002");
+
+        // 8. mTLS client-auth root reusing mirror cosigner key is rejected by SPKI distinctness.
+        let args_reused_root = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_path.to_str().unwrap(),
+            "--submit-cert",
+            submit_cert_path.to_str().unwrap(),
+            "--submit-key",
+            submit_key_path.to_str().unwrap(),
+            "--submit-client-auth-root",
+            shared_root_cert_path.to_str().unwrap(),
+            "--dev-mode",
+        ])
+        .unwrap();
+        let resolved_reused_root =
+            resolve_config(&args_reused_root, &MirrorFileConfig::default()).unwrap();
+        assert!(matches!(
+            open_runtime(&resolved_reused_root),
+            Err(StartupError::Signer(SignerError::SharedSpki { .. }))
+        ));
     }
 }

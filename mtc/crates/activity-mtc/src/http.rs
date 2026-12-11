@@ -39,7 +39,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceBuilder;
-use tower::limit::ConcurrencyLimitLayer;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
@@ -69,14 +69,26 @@ const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 const HTTP1_MAX_HEADERS: usize = 32;
 const HTTP1_MAX_BUF_SIZE: usize = 64 * 1024;
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
+struct BoundedState {
+    handle: MirrorHandle,
+    blocking_permits: Arc<Semaphore>,
+}
+
 /// Submission-only router (`POST /mtc/mirror/*`).
 pub fn submission_router(handle: MirrorHandle) -> Router {
+    let metrics_handle = handle.clone();
+    let state = BoundedState {
+        handle,
+        blocking_permits: Arc::new(Semaphore::new(SUBMISSION_CONCURRENCY)),
+    };
     let witness = Router::new()
         .route("/mtc/mirror/add-checkpoint", post(add_checkpoint))
         .route("/mtc/mirror/sign-subtree", post(sign_subtree))
@@ -88,9 +100,10 @@ pub fn submission_router(handle: MirrorHandle) -> Router {
         .route("/mtc/mirror/landmarks", post(post_landmarks))
         .layer(DefaultBodyLimit::max(MAX_LANDMARKS_COSE_BYTES));
     with_limits(
-        witness.merge(entries).merge(landmarks).with_state(handle),
+        witness.merge(entries).merge(landmarks).with_state(state),
         SUBMISSION_CONCURRENCY,
         SUBMISSION_TIMEOUT,
+        Some(metrics_handle),
     )
 }
 
@@ -102,6 +115,10 @@ pub fn submission_router(handle: MirrorHandle) -> Router {
 pub fn public_router(handle: MirrorHandle) -> Router {
     let ca_prefix = handle.identity().ca_log_prefix();
     let origin_prefix = handle.identity().origin_log_prefix();
+    let state = BoundedState {
+        handle,
+        blocking_permits: Arc::new(Semaphore::new(PUBLIC_CONCURRENCY)),
+    };
 
     let mut router = Router::new();
     for prefix in [ca_prefix.as_str(), origin_prefix.as_str()] {
@@ -112,8 +129,8 @@ pub fn public_router(handle: MirrorHandle) -> Router {
     let router = router
         .route(&format!("{ca_prefix}/landmarks"), get(landmarks))
         .layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
-        .with_state(handle);
-    with_limits(router, PUBLIC_CONCURRENCY, PUBLIC_TIMEOUT)
+        .with_state(state);
+    with_limits(router, PUBLIC_CONCURRENCY, PUBLIC_TIMEOUT, None)
 }
 
 /// Optional loopback/admin operational router (`GET /healthz`, `/readyz`, `/metrics`).
@@ -124,28 +141,68 @@ pub fn admin_router(handle: MirrorHandle) -> Router {
         .route("/metrics", get(metrics_text))
         .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT))
         .with_state(handle);
-    with_limits(router, MAX_ADMIN_CONNECTIONS, ADMIN_TIMEOUT)
+    with_limits(router, MAX_ADMIN_CONNECTIONS, ADMIN_TIMEOUT, None)
 }
 
-fn with_limits(router: Router, concurrency: usize, timeout: Duration) -> Router {
+fn with_limits(
+    router: Router,
+    concurrency: usize,
+    timeout: Duration,
+    submission_handle: Option<MirrorHandle>,
+) -> Router {
     router.layer(
         ServiceBuilder::new()
-            .layer(HandleErrorLayer::new(middleware_error))
+            .layer(HandleErrorLayer::new(move |error| {
+                middleware_error(error, submission_handle.clone())
+            }))
             .layer(LoadShedLayer::new())
-            .layer(ConcurrencyLimitLayer::new(concurrency))
+            .layer(GlobalConcurrencyLimitLayer::new(concurrency))
             .layer(TimeoutLayer::new(timeout)),
     )
 }
 
-async fn middleware_error(error: tower::BoxError) -> Response {
+async fn middleware_error(
+    error: tower::BoxError,
+    submission_handle: Option<MirrorHandle>,
+) -> Response {
     if error.is::<tower::timeout::error::Elapsed>() {
-        empty(StatusCode::REQUEST_TIMEOUT)
+        if let Some(handle) = submission_handle {
+            handle
+                .metrics()
+                .record_submission("middleware", StatusCode::GATEWAY_TIMEOUT.as_u16());
+            handle
+                .metrics()
+                .record_rejected_transition("middleware", "timeout");
+        }
+        empty(StatusCode::GATEWAY_TIMEOUT)
     } else if error.is::<tower::load_shed::error::Overloaded>() {
-        empty(StatusCode::SERVICE_UNAVAILABLE)
+        if let Some(handle) = submission_handle {
+            handle
+                .metrics()
+                .record_submission("middleware", StatusCode::SERVICE_UNAVAILABLE.as_u16());
+            handle
+                .metrics()
+                .record_rejected_transition("middleware", "overloaded");
+        }
+        service_unavailable()
     } else {
         tracing::error!("http middleware error: {error}");
+        if let Some(handle) = submission_handle {
+            handle
+                .metrics()
+                .record_submission("middleware", StatusCode::INTERNAL_SERVER_ERROR.as_u16());
+            handle
+                .metrics()
+                .record_rejected_transition("middleware", "internal");
+        }
         empty(StatusCode::INTERNAL_SERVER_ERROR)
     }
+}
+
+fn service_unavailable() -> Response {
+    let mut resp = empty(StatusCode::SERVICE_UNAVAILABLE);
+    insert(&mut resp, header::RETRY_AFTER, "1");
+    resp
 }
 
 /// Serves `router` over PQ-TLS 1.3 on `listener` with a hard concurrent
@@ -179,7 +236,10 @@ where
         let stream = tokio::select! {
             biased;
             () = &mut shutdown => break,
-            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                log_connection_join(joined);
+                continue;
+            }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     accept_backoff = ACCEPT_BACKOFF_INITIAL;
@@ -264,7 +324,10 @@ where
         let stream = tokio::select! {
             biased;
             () = &mut shutdown => break,
-            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                log_connection_join(joined);
+                continue;
+            }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     accept_backoff = ACCEPT_BACKOFF_INITIAL;
@@ -327,11 +390,21 @@ async fn serve_http1_connection<S>(
         .max_headers(HTTP1_MAX_HEADERS)
         .max_buf_size(HTTP1_MAX_BUF_SIZE);
     let mut conn = std::pin::pin!(builder.serve_connection(io, service));
+    let lifetime = tokio::time::sleep(MAX_CONNECTION_LIFETIME);
+    tokio::pin!(lifetime);
     tokio::select! {
         biased;
         () = wait_shutdown(conn_shutdown) => {
             conn.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
+        }
+        () = &mut lifetime => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(
+                drain_timeout.min(HTTP1_HEADER_READ_TIMEOUT),
+                conn.as_mut(),
+            )
+            .await;
         }
         _ = conn.as_mut() => {}
     }
@@ -348,11 +421,23 @@ async fn shutdown_connections(
 ) {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(drain_timeout, async {
-        while connections.join_next().await.is_some() {}
+        while let Some(joined) = connections.join_next().await {
+            log_connection_join(joined);
+        }
     })
     .await;
     connections.abort_all();
-    while connections.join_next().await.is_some() {}
+    while let Some(joined) = connections.join_next().await {
+        log_connection_join(joined);
+    }
+}
+
+fn log_connection_join(result: Result<(), tokio::task::JoinError>) {
+    if let Err(err) = result
+        && err.is_panic()
+    {
+        tracing::error!(error = %err, "connection task panicked");
+    }
 }
 
 fn log_accept_backoff(
@@ -432,11 +517,12 @@ fn is_connection_accept_error(err: &io::Error) -> bool {
 // --- Submission handlers ---
 
 async fn add_checkpoint(
-    State(handle): State<MirrorHandle>,
+    State(state): State<BoundedState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     const EP: &str = "add-checkpoint";
+    let handle = &state.handle;
     if !identity_encoding(&headers) {
         handle
             .metrics()
@@ -446,8 +532,21 @@ async fn add_checkpoint(
             .record_rejected_transition(EP, "unsupported_media_type");
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
+    let Ok(permit) = Arc::clone(&state.blocking_permits).try_acquire_owned() else {
+        handle
+            .metrics()
+            .record_submission(EP, StatusCode::SERVICE_UNAVAILABLE.as_u16());
+        handle
+            .metrics()
+            .record_rejected_transition(EP, "overloaded");
+        return service_unavailable();
+    };
     let h = handle.clone();
-    let result = tokio::task::spawn_blocking(move || h.add_checkpoint(&body)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        h.add_checkpoint(&body)
+    })
+    .await;
     let (resp, reason) = match result {
         Ok(Ok(AddCheckpoint::Stored)) => (empty(StatusCode::OK), None),
         Ok(Ok(AddCheckpoint::UnknownOrigin)) => {
@@ -481,24 +580,28 @@ async fn add_checkpoint(
 }
 
 async fn add_entries(
-    State(handle): State<MirrorHandle>,
+    State(state): State<BoundedState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     const EP: &str = "add-entries";
-    let (mut response, reason) = add_entries_inner(handle.clone(), headers, body).await;
+    let (mut response, reason) = add_entries_inner(state.clone(), headers, body).await;
     insert(&mut response, header::ACCEPT_ENCODING, "gzip");
-    handle
+    state
+        .handle
         .metrics()
         .record_submission(EP, response.status().as_u16());
     if let Some(reason) = reason {
-        handle.metrics().record_rejected_transition(EP, reason);
+        state
+            .handle
+            .metrics()
+            .record_rejected_transition(EP, reason);
     }
     response
 }
 
 async fn add_entries_inner(
-    handle: MirrorHandle,
+    state: BoundedState,
     headers: HeaderMap,
     body: Bytes,
 ) -> (Response, Option<&'static str>) {
@@ -508,7 +611,12 @@ async fn add_entries_inner(
             Some("unsupported_media_type"),
         );
     }
+    let Ok(permit) = Arc::clone(&state.blocking_permits).try_acquire_owned() else {
+        return (service_unavailable(), Some("overloaded"));
+    };
+    let handle = state.handle;
     let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let decoded = decode_entries_body(&headers, &body, MAX_ENTRIES_BODY)?;
         Ok::<_, StatusCode>(handle.add_entries(&decoded))
     })
@@ -546,11 +654,12 @@ async fn add_entries_inner(
 }
 
 async fn sign_subtree(
-    State(handle): State<MirrorHandle>,
+    State(state): State<BoundedState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     const EP: &str = "sign-subtree";
+    let handle = &state.handle;
     if !identity_encoding(&headers) {
         handle
             .metrics()
@@ -560,8 +669,21 @@ async fn sign_subtree(
             .record_rejected_transition(EP, "unsupported_media_type");
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
+    let Ok(permit) = Arc::clone(&state.blocking_permits).try_acquire_owned() else {
+        handle
+            .metrics()
+            .record_submission(EP, StatusCode::SERVICE_UNAVAILABLE.as_u16());
+        handle
+            .metrics()
+            .record_rejected_transition(EP, "overloaded");
+        return service_unavailable();
+    };
     let h = handle.clone();
-    let result = tokio::task::spawn_blocking(move || h.sign_subtree(&body)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        h.sign_subtree(&body)
+    })
+    .await;
     let (resp, reason) = match result {
         Ok(Ok(SignSubtree::Signed(signature))) => {
             (typed(StatusCode::OK, PLAIN, None, signature), None)
@@ -588,11 +710,12 @@ async fn sign_subtree(
 }
 
 async fn post_landmarks(
-    State(handle): State<MirrorHandle>,
+    State(state): State<BoundedState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     const EP: &str = "landmarks";
+    let handle = &state.handle;
     if !identity_encoding(&headers)
         || !is_cose_sign1_content_type(headers.get(header::CONTENT_TYPE))
     {
@@ -604,8 +727,21 @@ async fn post_landmarks(
             .record_rejected_transition(EP, "unsupported_media_type");
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
+    let Ok(permit) = Arc::clone(&state.blocking_permits).try_acquire_owned() else {
+        handle
+            .metrics()
+            .record_submission(EP, StatusCode::SERVICE_UNAVAILABLE.as_u16());
+        handle
+            .metrics()
+            .record_rejected_transition(EP, "overloaded");
+        return service_unavailable();
+    };
     let h = handle.clone();
-    let result = tokio::task::spawn_blocking(move || h.update_landmarks(&body)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        h.update_landmarks(&body)
+    })
+    .await;
     let (resp, reason) = match result {
         Ok(Ok(UpdateLandmarks::Stored)) => (empty(StatusCode::OK), None),
         Ok(Ok(UpdateLandmarks::Forbidden)) => (empty(StatusCode::FORBIDDEN), Some("forbidden")),
@@ -638,21 +774,30 @@ async fn post_landmarks(
 
 // --- Public read-only handlers ---
 
-async fn landmarks(State(handle): State<MirrorHandle>) -> Response {
-    let bytes = handle.landmarks_bytes();
+async fn landmarks(State(state): State<BoundedState>) -> Response {
+    let bytes = state.handle.landmarks_bytes();
     typed(StatusCode::OK, PLAIN, Some(SHORT_CACHE), bytes)
 }
 
-async fn checkpoint(State(handle): State<MirrorHandle>) -> Response {
-    match handle.published(None) {
+async fn checkpoint(State(state): State<BoundedState>) -> Response {
+    match state.handle.published(None) {
         Some(bytes) => typed(StatusCode::OK, PLAIN, Some(SHORT_CACHE), bytes),
         None => empty(StatusCode::NOT_FOUND),
     }
 }
 
-async fn tile(State(handle): State<MirrorHandle>, Path(tile_path): Path<String>) -> Response {
+async fn tile(State(state): State<BoundedState>, Path(tile_path): Path<String>) -> Response {
+    let Ok(permit) = Arc::clone(&state.blocking_permits).try_acquire_owned() else {
+        return service_unavailable();
+    };
+    let handle = state.handle;
     let full_path = format!("tile/{tile_path}");
-    match tokio::task::spawn_blocking(move || handle.tile(None, &full_path)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        handle.tile(None, &full_path)
+    })
+    .await
+    {
         Ok(Some(bytes)) => typed(StatusCode::OK, TILE_TYPE, Some(TILE_CACHE), bytes),
         Ok(None) => empty(StatusCode::NOT_FOUND),
         Err(join_err) => internal(&join_err),

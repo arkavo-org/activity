@@ -1004,7 +1004,7 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
             vec![
                 "-c".to_owned(),
                 format!(
-                    "test \"$ARKAVO_KMS_KEY_ID\" = \"arn:aws:kms:us-east-1:111122223333:key/abc\" && printf '%s' '{dek_b64}'"
+                    "cat >/dev/null && test \"$ARKAVO_KMS_KEY_ID\" = \"arn:aws:kms:us-east-1:111122223333:key/abc\" && printf '%s' '{dek_b64}'"
                 ),
             ],
             true,
@@ -3056,4 +3056,162 @@ fn pqtls_provider_rejects_classical_keys_and_enforces_pq_groups() {
         mldsa.to_pkcs8_der().unwrap().to_vec(),
     ));
     assert!(p.key_provider.load_private_key(mldsa_der).is_ok());
+}
+
+#[test]
+fn review_regressions_identity_pen0_default_parity_and_landmark_tail_regrowth() {
+    use crate::{
+        DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER, DEFAULT_MIRROR_TRUST_ANCHOR_ID,
+        LandmarksTransitionError,
+    };
+
+    // MirrorIdentity::documentation_default() must match validated MirrorIdentity::new().
+    assert_eq!(
+        MirrorIdentity::documentation_default(),
+        MirrorIdentity::new(
+            DEFAULT_CA_TRUST_ANCHOR_ID,
+            DEFAULT_MIRROR_TRUST_ANCHOR_ID,
+            DEFAULT_LOG_NUMBER,
+        )
+        .unwrap()
+    );
+
+    // Reserved PEN 0 must be rejected.
+    assert!(matches!(
+        TrustAnchorId::from_dotted("0.1001", "ca"),
+        Err(IdentityError::InvalidTrustAnchorId { role: "ca" })
+    ));
+    assert!(matches!(
+        TrustAnchorId::from_dotted("0", "mirror"),
+        Err(IdentityError::InvalidTrustAnchorId { role: "mirror" })
+    ));
+
+    // Landmark tail regrowth across a latest_landmark advance must be rejected
+    // as equivocation (prev={10,9,8} -> next={11,10,9,8,7} must fail).
+    let now_secs = 1_750_000_000u64;
+    let prev = LandmarkDocument::parse(
+        format!(
+            "10\n100 {}\n90 {}\n80 {}\n",
+            now_secs + 300,
+            now_secs + 200,
+            now_secs - 10
+        )
+        .as_bytes(),
+        now_secs,
+    )
+    .unwrap();
+    let regrown = LandmarkDocument::parse(
+        format!(
+            "11\n110 {}\n100 {}\n90 {}\n80 {}\n50 {}\n",
+            now_secs + 400,
+            now_secs + 300,
+            now_secs + 200,
+            now_secs - 10,
+            now_secs - 50
+        )
+        .as_bytes(),
+        now_secs,
+    )
+    .unwrap();
+    assert_eq!(
+        LandmarkDocument::check_transition(Some(&prev), &regrown, 200),
+        Err(LandmarksTransitionError::Equivocation)
+    );
+
+    // Non-regrowing advance (same or higher oldest landmark) must succeed.
+    let valid_advance = LandmarkDocument::parse(
+        format!(
+            "11\n110 {}\n100 {}\n90 {}\n80 {}\n",
+            now_secs + 400,
+            now_secs + 300,
+            now_secs + 200,
+            now_secs - 10
+        )
+        .as_bytes(),
+        now_secs,
+    )
+    .unwrap();
+    assert_eq!(
+        LandmarkDocument::check_transition(Some(&prev), &valid_advance, 200),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn add_entries_trailing_bytes_rejected_without_mutating_mirror_state() {
+    let identity = MirrorIdentity::new("54321.1001", "54321.1002", 1).unwrap();
+    let keys = test_keys_for(identity.clone());
+    let root_dir = tempfile::tempdir().unwrap();
+    let handle = MirrorHandle::open(
+        &root_dir.path().join("public"),
+        &root_dir.path().join("private/ticket.key"),
+        identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+    let submit = handle.submission_router();
+
+    let (entries, root, hashes) = build_log(8);
+    let text = CheckpointText::new(identity.log_origin(), 8, root, &[]).unwrap();
+    let sig = sign_ca_checkpoint_for(&identity, &keys.ca_key, CA_TIMESTAMP_SECS, &text);
+    let note = Note::new(&text.to_bytes(), &[sig]).unwrap();
+    let add_cp = serialize_add_checkpoint_request(0, &[], &note).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, add_cp)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Send valid entry package followed by trailing junk bytes.
+    let pkg = package_for(&entries, 8, 0, 8, &MapReader { hashes: &hashes });
+    let mut bad_upload = upload_for_origin(identity.log_origin(), 0, 8, &[], &[pkg]);
+    bad_upload.extend_from_slice(b"junk");
+    let (status, _, _) = send(
+        &submit,
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            bad_upload,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Mirror state must remain completely untouched (0 stored entries, 0 committed).
+    let gauges = handle.gauges();
+    assert_eq!(gauges.stored_entries, 0);
+    assert_eq!(gauges.committed_tree_size, 0);
+    assert_eq!(gauges.pending_tree_size, 8);
+}
+
+#[cfg(unix)]
+#[test]
+fn load_cert_chain_and_tile_refuse_symlinks() {
+    use crate::load_cert_chain;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_file = dir.path().join("real.pem");
+    fs::write(&real_file, b"not-a-cert").unwrap();
+    let link_file = dir.path().join("link.pem");
+    symlink(&real_file, &link_file).unwrap();
+    assert!(load_cert_chain(&link_file).is_err());
+
+    let identity = MirrorIdentity::new("54321.1001", "54321.1002", 1).unwrap();
+    let keys = test_keys_for(identity.clone());
+    let public_dir = dir.path().join("public");
+    let handle = MirrorHandle::open(
+        &public_dir,
+        &dir.path().join("private/ticket.key"),
+        identity,
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+    .unwrap();
+    let tile_dir = public_dir.join("tile/0");
+    fs::create_dir_all(&tile_dir).unwrap();
+    let outside = dir.path().join("outside-secret");
+    fs::write(&outside, b"secret-bytes").unwrap();
+    symlink(&outside, tile_dir.join("000")).unwrap();
+    assert!(handle.tile(None, "tile/0/000").is_none());
 }
