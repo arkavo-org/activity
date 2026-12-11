@@ -73,7 +73,7 @@ fn run(command: Command) -> Result<u64, Box<dyn Error>> {
             let tiles = DirTiles::new(&log.dir);
             let hashes = TileHashReader::new(size, *checkpoint.hash(), &tiles);
             let entry = read_entry(&log.dir, &checkpoint, *index)?;
-            Entry::decode(&entry)?.check_complete_for(checkpoint.origin())?;
+            Entry::decode(&entry)?.check_complete()?;
             let proof = inclusion_proof(size, *index, &hashes)?;
             verify_inclusion(&checkpoint, *index, &entry, &proof)?;
             Ok(size)

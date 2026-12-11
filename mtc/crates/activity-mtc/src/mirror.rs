@@ -705,11 +705,14 @@ impl Mirror {
                 self.entries.extend(added_entries);
                 self.hashes.extend(added_hashes);
                 let next_entry = self.entry_count()?;
-                Ok(AddEntries::Accepted(self.mirror_info(
-                    header.upload_end,
-                    next_entry,
-                    &target.note,
-                )))
+                let (info_size, info_note) = if next_entry > header.upload_end {
+                    (pending.size, pending.note.as_slice())
+                } else {
+                    (header.upload_end, target.note.as_slice())
+                };
+                Ok(AddEntries::Accepted(
+                    self.mirror_info(info_size, next_entry, info_note),
+                ))
             }
             Ingest::Complete => {
                 let count = u64_len(staged.len())?;
@@ -722,7 +725,7 @@ impl Mirror {
                         .unwrap_or_else(|| target.note.clone());
                     return Ok(AddEntries::Conflict(self.mirror_info(
                         pending_size.unwrap_or(header.upload_end),
-                        count,
+                        self.entry_count()?,
                         &note,
                     )));
                 }
@@ -790,9 +793,38 @@ impl Mirror {
         upload_end: u64,
         target: &Known,
     ) -> Result<AddEntries, MirrorError> {
+        self.ensure_target_entry_bundle(upload_end)?;
         self.write_hash_tiles(self.mirror_size, upload_end)?;
         let lines = self.sign_and_publish(target)?;
         Ok(AddEntries::Signed(lines))
+    }
+
+    /// Materializes the partial entry bundle for `target_size` when the stored
+    /// entry frontier already exceeds `target_size` (e.g. a retry of an older
+    /// known checkpoint after a larger upload persisted entries but failed
+    /// before publishing), so the published checkpoint's entry tile is always
+    /// readable.
+    fn ensure_target_entry_bundle(&self, target_size: u64) -> Result<(), MirrorError> {
+        let full = u64::from(TlogTile::FULL_WIDTH);
+        let partial_width = (target_size % full) as u32;
+        if partial_width == 0 {
+            return Ok(());
+        }
+        let tile_index = target_size / full;
+        let path = self.dir.join(bundle_file(tile_index, partial_width));
+        if path.try_exists()? {
+            return Ok(());
+        }
+        let start =
+            usize::try_from(tile_index * full).map_err(|_| MirrorError::Corrupt("index"))?;
+        let end = usize::try_from(target_size).map_err(|_| MirrorError::Corrupt("index"))?;
+        if end > self.entries.len() {
+            return Err(MirrorError::Corrupt("entry count behind target"));
+        }
+        let bytes =
+            crate::durable::encode_bundle(self.entries[start..end].iter().map(Vec::as_slice))?;
+        write_durably(&path, &bytes)?;
+        Ok(())
     }
 
     fn sign_and_publish(&mut self, target: &Known) -> Result<Vec<u8>, MirrorError> {

@@ -66,11 +66,22 @@ pub(crate) fn lock_mirror_dir(dir: &Path) -> Result<File, MirrorError> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(&lock_path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(MirrorError::Io(io::Error::new(
             ErrorKind::InvalidInput,
             "mirror.lock must be a regular file",
         )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(MirrorError::Io(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "mirror.lock must not be accessible to group or others",
+            )));
+        }
     }
     file.try_lock().map_err(|err| match err {
         TryLockError::WouldBlock => MirrorError::Locked,
