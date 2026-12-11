@@ -20,8 +20,8 @@ use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
 
 use crate::durable::read_regular_nofollow;
 use crate::keys::{
-    KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, MlDsaPublicKey, extract_cert_spki_der,
-    read_private_bytes,
+    KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, extract_cert_spki_der, read_private_bytes,
+    validate_ca_root_cert,
 };
 
 /// Maximum certificate or root bundle PEM size accepted at startup.
@@ -139,37 +139,71 @@ pub fn load_cert_chain_spkis(path: &Path) -> Result<Vec<Vec<u8>>, TlsError> {
     Ok(spkis)
 }
 
-/// Builds a [`RootCertStore`] from PEM certificates at `path`.
+/// Builds a [`RootCertStore`] from PEM CA/root certificates at `path`.
+///
+/// Every certificate in `path` is validated to carry a canonical ML-DSA-44/65/87
+/// SPKI and `BasicConstraints CA:TRUE`; non-ML-DSA, non-canonical, or non-CA
+/// certificates fail closed immediately.
 ///
 /// # Errors
-/// Fails if the file cannot be read, contains no certificates, or any
-/// certificate is rejected by `rustls`.
+/// Fails if the file cannot be read, contains no certificates, any certificate
+/// is non-ML-DSA / malformed / not `CA:TRUE`, or `rustls` rejects it.
 pub fn load_root_store(path: &Path) -> Result<RootCertStore, TlsError> {
+    let (store, _) = load_root_store_with_spkis(path, false)?;
+    Ok(store)
+}
+
+fn load_root_store_with_spkis(
+    path: &Path,
+    require_client_auth_compatible: bool,
+) -> Result<(RootCertStore, Vec<Vec<u8>>), TlsError> {
     let certs = load_cert_chain(path)?;
     let mut store = RootCertStore::empty();
-    for cert in certs {
-        let spki = extract_cert_spki_der(cert.as_ref())?;
-        let _ = MlDsaPublicKey::from_spki_der(&spki)?;
+    let mut spkis = Vec::with_capacity(certs.len());
+    for (idx, cert) in certs.into_iter().enumerate() {
+        let spki = validate_ca_root_cert(cert.as_ref(), require_client_auth_compatible).map_err(
+            |err| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("{} root certificate[{idx}]: {err}", path.display()),
+                )
+            },
+        )?;
         store.add(cert)?;
+        spkis.push(spki);
     }
-    Ok(store)
+    Ok((store, spkis))
+}
+
+/// Loaded PQ-TLS 1.3 server configuration and single-read extracted SPKIs for
+/// startup pairwise identity distinctness checks.
+pub struct LoadedServerTls {
+    /// Configured PQ-TLS 1.3 server config.
+    pub config: Arc<ServerConfig>,
+    /// Leaf certificate SPKI DER.
+    pub leaf_spki: Vec<u8>,
+    /// Any intermediate CA certificate SPKI DERs present in the server chain.
+    pub extra_chain_spkis: Vec<Vec<u8>>,
+    /// Client-auth trust-anchor SPKI DERs loaded from `client_auth_root` (empty if no mTLS).
+    pub client_auth_root_spkis: Vec<Vec<u8>>,
 }
 
 /// Loads a PQ-TLS 1.3 [`ServerConfig`] from `cert_path` and `key_path` (mode
 /// `0600`, `O_NOFOLLOW`, PKCS#8 ML-DSA matching the leaf certificate SPKI),
-/// optionally enforcing mutual TLS against `client_auth_root`.
-///
-/// Returns `(server_config, leaf_spki_der)` for startup pairwise SPKI
-/// distinctness checks.
+/// optionally enforcing mutual TLS against `client_auth_root` (read once,
+/// enforcing canonical ML-DSA SPKI, `BasicConstraints CA:TRUE`, and — if an
+/// `ExtendedKeyUsage` extension is present — requiring `clientAuth` without
+/// `serverAuth` or `anyExtendedKeyUsage`).
 ///
 /// # Errors
-/// Fails closed on bad permissions/symlinks, non-ML-DSA keys, leaf SPKI
-/// mismatch, invalid client-auth root, or rustls configuration errors.
-pub fn load_server_tls(
+/// Fails closed on bad permissions/symlinks, non-ML-DSA keys or roots, leaf SPKI
+/// mismatch, malformed intermediate CA certificates, non-CA or incompatible-EKU
+/// client-auth roots, or rustls configuration errors.
+pub fn load_server_tls_detailed(
     cert_path: &Path,
     key_path: &Path,
     client_auth_root: Option<&Path>,
-) -> Result<(Arc<ServerConfig>, Vec<u8>), TlsError> {
+) -> Result<LoadedServerTls, TlsError> {
     if CryptoProvider::get_default().is_none() {
         let _ = pq_provider().install_default();
     }
@@ -178,6 +212,20 @@ pub fn load_server_tls(
         .first()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "tls certificate"))?;
     let leaf_spki = extract_cert_spki_der(leaf.as_ref())?;
+    let mut extra_chain_spkis = Vec::with_capacity(certs.len().saturating_sub(1));
+    for (idx, inter) in certs[1..].iter().enumerate() {
+        let spki = validate_ca_root_cert(inter.as_ref(), false).map_err(|err| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "{} intermediate certificate[{}]: {err}",
+                    cert_path.display(),
+                    idx + 1
+                ),
+            )
+        })?;
+        extra_chain_spkis.push(spki);
+    }
 
     // Enforce strict 0600 + O_NOFOLLOW + O_NONBLOCK on the TLS private key.
     let key_pem = read_private_bytes(key_path, MAX_PRIVATE_KEY_FILE_BYTES)?;
@@ -196,13 +244,40 @@ pub fn load_server_tls(
         ));
     }
 
-    let client_roots = match client_auth_root {
-        Some(path) => Some(load_root_store(path)?),
-        None => None,
+    let (client_roots, client_auth_root_spkis) = match client_auth_root {
+        Some(path) => {
+            let (store, spkis) = load_root_store_with_spkis(path, true)?;
+            (Some(store), spkis)
+        }
+        None => (None, Vec::new()),
     };
 
     let config = build_server_config(certs, key, client_roots)?;
-    Ok((Arc::new(config), leaf_spki))
+    Ok(LoadedServerTls {
+        config: Arc::new(config),
+        leaf_spki,
+        extra_chain_spkis,
+        client_auth_root_spkis,
+    })
+}
+
+/// Loads a PQ-TLS 1.3 [`ServerConfig`] from `cert_path` and `key_path` (mode
+/// `0600`, `O_NOFOLLOW`, PKCS#8 ML-DSA matching the leaf certificate SPKI),
+/// optionally enforcing mutual TLS against `client_auth_root`.
+///
+/// Returns `(server_config, leaf_spki_der)` for startup pairwise SPKI
+/// distinctness checks.
+///
+/// # Errors
+/// Fails closed on bad permissions/symlinks, non-ML-DSA keys or roots, leaf SPKI
+/// mismatch, invalid client-auth root, or rustls configuration errors.
+pub fn load_server_tls(
+    cert_path: &Path,
+    key_path: &Path,
+    client_auth_root: Option<&Path>,
+) -> Result<(Arc<ServerConfig>, Vec<u8>), TlsError> {
+    let loaded = load_server_tls_detailed(cert_path, key_path, client_auth_root)?;
+    Ok((loaded.config, loaded.leaf_spki))
 }
 
 /// Builds a PQ-TLS 1.3 [`ServerConfig`] from in-memory certificates, key, and

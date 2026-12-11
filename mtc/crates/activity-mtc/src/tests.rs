@@ -4007,3 +4007,462 @@ async fn older_target_overlap_retry_materializes_partial_bundle_and_avoids_inver
     assert_eq!(reopened.gauges().committed_tree_size, 350);
     assert_eq!(reopened.gauges().stored_entries, 350);
 }
+
+fn test_der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if value.len() < 0x80 {
+        out.push(u8::try_from(value.len()).unwrap());
+    } else if value.len() <= 0xff {
+        out.push(0x81);
+        out.push(u8::try_from(value.len()).unwrap());
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+fn build_test_cert_der_with_raw_exts(
+    version_override: Option<&[u8]>,
+    alg_id: &[u8],
+    spki_der: &[u8],
+    raw_exts: &[u8],
+    sig_unused_bits: u8,
+    sign_fn: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> Vec<u8> {
+    let dn = test_der_tlv(
+        0x30,
+        &test_der_tlv(
+            0x31,
+            &test_der_tlv(
+                0x30,
+                &[
+                    0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x09, b't', b'e', b's', b't', b'-', b'c',
+                    b'e', b'r', b't',
+                ],
+            ),
+        ),
+    );
+    let mut validity_inner = test_der_tlv(0x17, b"250101000000Z");
+    validity_inner.extend_from_slice(&test_der_tlv(0x17, b"350101000000Z"));
+    let validity = test_der_tlv(0x30, &validity_inner);
+
+    let mut tbs_inner = Vec::new();
+    if let Some(ver) = version_override {
+        tbs_inner.extend_from_slice(ver);
+    } else {
+        tbs_inner.extend_from_slice(&test_der_tlv(0xA0, &[0x02, 0x01, 0x02]));
+    }
+    tbs_inner.extend_from_slice(&[0x02, 0x01, 0x01]);
+    tbs_inner.extend_from_slice(alg_id);
+    tbs_inner.extend_from_slice(&dn);
+    tbs_inner.extend_from_slice(&validity);
+    tbs_inner.extend_from_slice(&dn);
+    tbs_inner.extend_from_slice(spki_der);
+    if !raw_exts.is_empty() {
+        tbs_inner.extend_from_slice(&test_der_tlv(0xA3, &test_der_tlv(0x30, raw_exts)));
+    }
+    let tbs = test_der_tlv(0x30, &tbs_inner);
+    let sig = sign_fn(&tbs);
+    let mut sig_bits = Vec::with_capacity(1 + sig.len());
+    sig_bits.push(sig_unused_bits);
+    sig_bits.extend_from_slice(&sig);
+    let mut cert_inner = Vec::new();
+    cert_inner.extend_from_slice(&tbs);
+    cert_inner.extend_from_slice(alg_id);
+    cert_inner.extend_from_slice(&test_der_tlv(0x03, &sig_bits));
+    test_der_tlv(0x30, &cert_inner)
+}
+
+fn build_test_cert_der(
+    alg_id: &[u8],
+    spki_der: &[u8],
+    is_ca: Option<bool>,
+    eku_oids: Option<&[&[u8]]>,
+    sign_fn: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> Vec<u8> {
+    let mut exts = Vec::new();
+    if let Some(ca) = is_ca {
+        let bc_val = if ca {
+            test_der_tlv(0x30, &[0x01, 0x01, 0xFF])
+        } else {
+            test_der_tlv(0x30, &[])
+        };
+        exts.extend_from_slice(&test_der_tlv(
+            0x30,
+            &[
+                test_der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+                vec![0x01, 0x01, 0xFF],
+                test_der_tlv(0x04, &bc_val),
+            ]
+            .concat(),
+        ));
+    }
+    if let Some(oids) = eku_oids {
+        let mut inner = Vec::new();
+        for oid in oids {
+            inner.extend_from_slice(&test_der_tlv(0x06, oid));
+        }
+        exts.extend_from_slice(&test_der_tlv(
+            0x30,
+            &[
+                test_der_tlv(0x06, &[0x55, 0x1D, 0x25]),
+                test_der_tlv(0x04, &test_der_tlv(0x30, &inner)),
+            ]
+            .concat(),
+        ));
+    }
+    build_test_cert_der_with_raw_exts(None, alg_id, spki_der, &exts, 0x00, sign_fn)
+}
+
+#[test]
+fn load_root_store_and_validate_ca_root_enforce_canonical_mldsa_ca_and_eku() {
+    use crate::keys::{pem_encode, validate_ca_root_cert};
+    use crate::pqtls::load_root_store;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+    const OID_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+    const OID_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+    const OID_ANY_EKU: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Valid ML-DSA-44 / 65 / 87 CA:TRUE roots succeed in load_root_store.
+    let mut valid_bundle = String::new();
+    for level in [MlDsaLevel::L44, MlDsaLevel::L65, MlDsaLevel::L87] {
+        let key = MlDsaKey::generate(level).unwrap();
+        let der = build_test_cert_der(
+            &key.level().algorithm_identifier_der(),
+            &key.public_key().spki_der(),
+            Some(true),
+            None,
+            |tbs| key.sign(tbs).unwrap(),
+        );
+        valid_bundle.push_str(&pem_encode("CERTIFICATE", &der));
+    }
+    let valid_path = dir.path().join("valid-roots.pem");
+    fs::write(&valid_path, &valid_bundle).unwrap();
+    assert!(load_root_store(&valid_path).is_ok());
+
+    // 2. Classical ECDSA P-256 CA root is rejected by load_root_store.
+    let rng = SystemRandom::new();
+    let ecdsa_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let ecdsa =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ecdsa_pkcs8.as_ref()).unwrap();
+    let ecdsa_alg = test_der_tlv(
+        0x30,
+        &[
+            test_der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+            test_der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+        ]
+        .concat(),
+    );
+    let mut ecdsa_pub_bits = vec![0x00];
+    ecdsa_pub_bits.extend_from_slice(ecdsa.public_key().as_ref());
+    let ecdsa_spki = test_der_tlv(
+        0x30,
+        &[ecdsa_alg, test_der_tlv(0x03, &ecdsa_pub_bits)].concat(),
+    );
+    let ecdsa_sig_alg = test_der_tlv(
+        0x30,
+        &test_der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]),
+    );
+    let ecdsa_der = build_test_cert_der(&ecdsa_sig_alg, &ecdsa_spki, Some(true), None, |tbs| {
+        ecdsa.sign(&rng, tbs).unwrap().as_ref().to_vec()
+    });
+    let ecdsa_pem = pem_encode("CERTIFICATE", &ecdsa_der);
+    let classical_path = dir.path().join("classical-root.pem");
+    fs::write(&classical_path, &ecdsa_pem).unwrap();
+    assert!(
+        load_root_store(&classical_path).is_err(),
+        "classical ECDSA root must be rejected"
+    );
+
+    // 3. Mixed [ML-DSA CA root, classical ECDSA root] bundle is rejected.
+    let mixed_path = dir.path().join("mixed-roots.pem");
+    fs::write(&mixed_path, format!("{valid_bundle}{ecdsa_pem}")).unwrap();
+    assert!(
+        load_root_store(&mixed_path).is_err(),
+        "mixed ML-DSA + classical root bundle must be rejected"
+    );
+
+    // 4. Malformed DER / SPKI is rejected.
+    let bad_der_path = dir.path().join("malformed.pem");
+    fs::write(
+        &bad_der_path,
+        pem_encode("CERTIFICATE", &[0x30, 0x03, 0x02, 0x01, 0x00]),
+    )
+    .unwrap();
+    assert!(load_root_store(&bad_der_path).is_err());
+
+    // 5. CA:FALSE ML-DSA leaf cert passed as root is rejected.
+    let leaf_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+    let leaf_der = build_test_cert_der(
+        &leaf_key.level().algorithm_identifier_der(),
+        &leaf_key.public_key().spki_der(),
+        Some(false),
+        None,
+        |tbs| leaf_key.sign(tbs).unwrap(),
+    );
+    let leaf_as_root_path = dir.path().join("leaf-as-root.pem");
+    fs::write(&leaf_as_root_path, pem_encode("CERTIFICATE", &leaf_der)).unwrap();
+    assert!(
+        load_root_store(&leaf_as_root_path).is_err(),
+        "CA:FALSE leaf cert must not be accepted as trust root"
+    );
+
+    // 6. Strict canonical X.509 v3 DER & EKU regressions on validate_ca_root_cert:
+    let ca_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let alg = ca_key.level().algorithm_identifier_der();
+    let spki = ca_key.public_key().spki_der();
+    let bc_true_ext = test_der_tlv(
+        0x30,
+        &[
+            test_der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+            vec![0x01, 0x01, 0xFF],
+            test_der_tlv(0x04, &test_der_tlv(0x30, &[0x01, 0x01, 0xFF])),
+        ]
+        .concat(),
+    );
+
+    // 6a. Non-v3 version rejected.
+    let v2_cert = build_test_cert_der_with_raw_exts(
+        Some(&test_der_tlv(0xA0, &[0x02, 0x01, 0x01])),
+        &alg,
+        &spki,
+        &bc_true_ext,
+        0x00,
+        |tbs| ca_key.sign(tbs).unwrap(),
+    );
+    assert!(validate_ca_root_cert(&v2_cert, false).is_err());
+
+    // 6b. Non-zero unused bits in outer signatureValue BIT STRING rejected.
+    let bad_sig_bits =
+        build_test_cert_der_with_raw_exts(None, &alg, &spki, &bc_true_ext, 0x01, |tbs| {
+            ca_key.sign(tbs).unwrap()
+        });
+    assert!(validate_ca_root_cert(&bad_sig_bits, false).is_err());
+
+    // 6c. Non-canonical critical BOOLEAN (0x01 instead of 0xFF) rejected.
+    let bad_crit_ext = test_der_tlv(
+        0x30,
+        &[
+            test_der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+            vec![0x01, 0x01, 0x01],
+            test_der_tlv(0x04, &test_der_tlv(0x30, &[0x01, 0x01, 0xFF])),
+        ]
+        .concat(),
+    );
+    let bad_crit_cert =
+        build_test_cert_der_with_raw_exts(None, &alg, &spki, &bad_crit_ext, 0x00, |tbs| {
+            ca_key.sign(tbs).unwrap()
+        });
+    assert!(validate_ca_root_cert(&bad_crit_cert, false).is_err());
+
+    // 6d. Negative pathLenConstraint rejected.
+    let neg_pathlen_ext = test_der_tlv(
+        0x30,
+        &[
+            test_der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+            vec![0x01, 0x01, 0xFF],
+            test_der_tlv(
+                0x04,
+                &test_der_tlv(0x30, &[0x01, 0x01, 0xFF, 0x02, 0x01, 0xFF]),
+            ),
+        ]
+        .concat(),
+    );
+    let neg_pathlen_cert =
+        build_test_cert_der_with_raw_exts(None, &alg, &spki, &neg_pathlen_ext, 0x00, |tbs| {
+            ca_key.sign(tbs).unwrap()
+        });
+    assert!(validate_ca_root_cert(&neg_pathlen_cert, false).is_err());
+
+    // 6e. Duplicate BasicConstraints rejected.
+    let dup_bc_exts = [bc_true_ext.clone(), bc_true_ext.clone()].concat();
+    let dup_bc_cert =
+        build_test_cert_der_with_raw_exts(None, &alg, &spki, &dup_bc_exts, 0x00, |tbs| {
+            ca_key.sign(tbs).unwrap()
+        });
+    assert!(validate_ca_root_cert(&dup_bc_cert, false).is_err());
+
+    // 6f. Empty EKU SEQUENCE rejected unconditionally (even when client_auth check is false).
+    let empty_eku_cert = build_test_cert_der(&alg, &spki, Some(true), Some(&[]), |tbs| {
+        ca_key.sign(tbs).unwrap()
+    });
+    assert!(validate_ca_root_cert(&empty_eku_cert, false).is_err());
+
+    // 6g. Duplicate EKU extension rejected.
+    let eku_client_ext = test_der_tlv(
+        0x30,
+        &[
+            test_der_tlv(0x06, &[0x55, 0x1D, 0x25]),
+            test_der_tlv(
+                0x04,
+                &test_der_tlv(0x30, &test_der_tlv(0x06, OID_CLIENT_AUTH)),
+            ),
+        ]
+        .concat(),
+    );
+    let dup_eku_exts = [bc_true_ext, eku_client_ext.clone(), eku_client_ext].concat();
+    let dup_eku_cert =
+        build_test_cert_der_with_raw_exts(None, &alg, &spki, &dup_eku_exts, 0x00, |tbs| {
+            ca_key.sign(tbs).unwrap()
+        });
+    assert!(validate_ca_root_cert(&dup_eku_cert, true).is_err());
+
+    // 6h. Combined [clientAuth, serverAuth] and [clientAuth, anyExtendedKeyUsage] rejected for client-auth roots.
+    let dual_eku = build_test_cert_der(
+        &alg,
+        &spki,
+        Some(true),
+        Some(&[OID_CLIENT_AUTH, OID_SERVER_AUTH]),
+        |tbs| ca_key.sign(tbs).unwrap(),
+    );
+    assert!(validate_ca_root_cert(&dual_eku, true).is_err());
+    let any_eku = build_test_cert_der(
+        &alg,
+        &spki,
+        Some(true),
+        Some(&[OID_CLIENT_AUTH, OID_ANY_EKU]),
+        |tbs| ca_key.sign(tbs).unwrap(),
+    );
+    assert!(validate_ca_root_cert(&any_eku, true).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn load_server_tls_detailed_enforces_client_auth_eku_and_validates_intermediates() {
+    use crate::keys::pem_encode;
+    use crate::pqtls::load_server_tls_detailed;
+
+    const OID_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+    const OID_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+
+    let dir = tempfile::tempdir().unwrap();
+    let srv_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+    let srv_cert_der = build_test_cert_der(
+        &srv_key.level().algorithm_identifier_der(),
+        &srv_key.public_key().spki_der(),
+        Some(false),
+        None,
+        |tbs| srv_key.sign(tbs).unwrap(),
+    );
+    let srv_cert_pem = pem_encode("CERTIFICATE", &srv_cert_der);
+    let srv_cert_path = dir.path().join("submit.pem");
+    let srv_key_path = dir.path().join("submit.key");
+    fs::write(&srv_cert_path, &srv_cert_pem).unwrap();
+    srv_key.write_pem_file(&srv_key_path).unwrap();
+
+    // 1. serverAuth-only and dual [clientAuth, serverAuth] roots are rejected as submit client-auth root.
+    for (name, ekus) in [
+        ("server-only", &[OID_SERVER_AUTH][..]),
+        ("dual", &[OID_CLIENT_AUTH, OID_SERVER_AUTH][..]),
+    ] {
+        let root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+        let root_der = build_test_cert_der(
+            &root_key.level().algorithm_identifier_der(),
+            &root_key.public_key().spki_der(),
+            Some(true),
+            Some(ekus),
+            |tbs| root_key.sign(tbs).unwrap(),
+        );
+        let root_path = dir.path().join(format!("{name}-root.pem"));
+        fs::write(&root_path, pem_encode("CERTIFICATE", &root_der)).unwrap();
+        assert!(
+            load_server_tls_detailed(&srv_cert_path, &srv_key_path, Some(&root_path)).is_err(),
+            "{name} root must be rejected as submit client-auth root"
+        );
+    }
+
+    // 2. clientAuth-only ML-DSA CA root + valid ML-DSA CA:TRUE intermediate succeeds
+    //    and reports leaf, intermediate, and client-auth root SPKIs from one load.
+    let client_root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let client_root_der = build_test_cert_der(
+        &client_root_key.level().algorithm_identifier_der(),
+        &client_root_key.public_key().spki_der(),
+        Some(true),
+        Some(&[OID_CLIENT_AUTH]),
+        |tbs| client_root_key.sign(tbs).unwrap(),
+    );
+    let client_root_path = dir.path().join("client-root.pem");
+    fs::write(
+        &client_root_path,
+        pem_encode("CERTIFICATE", &client_root_der),
+    )
+    .unwrap();
+
+    let inter_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let inter_der = build_test_cert_der(
+        &inter_key.level().algorithm_identifier_der(),
+        &inter_key.public_key().spki_der(),
+        Some(true),
+        None,
+        |tbs| inter_key.sign(tbs).unwrap(),
+    );
+    let chain_path = dir.path().join("submit-chain.pem");
+    fs::write(
+        &chain_path,
+        format!("{srv_cert_pem}{}", pem_encode("CERTIFICATE", &inter_der)),
+    )
+    .unwrap();
+    let loaded = load_server_tls_detailed(&chain_path, &srv_key_path, Some(&client_root_path))
+        .expect("valid leaf + ML-DSA CA:TRUE intermediate + clientAuth root must succeed");
+    assert_eq!(loaded.leaf_spki, srv_key.public_key().spki_der());
+    assert_eq!(
+        loaded.extra_chain_spkis,
+        vec![inter_key.public_key().spki_der()]
+    );
+    assert_eq!(
+        loaded.client_auth_root_spkis,
+        vec![client_root_key.public_key().spki_der()]
+    );
+
+    // 3. CA:FALSE intermediate in server chain fails closed with contextual error.
+    let bad_inter_der = build_test_cert_der(
+        &inter_key.level().algorithm_identifier_der(),
+        &inter_key.public_key().spki_der(),
+        Some(false),
+        None,
+        |tbs| inter_key.sign(tbs).unwrap(),
+    );
+    let bad_chain_path = dir.path().join("bad-submit-chain.pem");
+    fs::write(
+        &bad_chain_path,
+        format!(
+            "{srv_cert_pem}{}",
+            pem_encode("CERTIFICATE", &bad_inter_der)
+        ),
+    )
+    .unwrap();
+    let err = load_server_tls_detailed(&bad_chain_path, &srv_key_path, Some(&client_root_path))
+        .err()
+        .expect("CA:FALSE intermediate must fail closed")
+        .to_string();
+    assert!(
+        err.contains("intermediate certificate[1]"),
+        "error should identify bundle and intermediate index: {err}"
+    );
+}
+
+#[test]
+fn mirror_lock_refuses_non_regular_directory_path() {
+    let keys = test_keys();
+    let root_dir = tempfile::tempdir().unwrap();
+    let public_dir = root_dir.path().join("public");
+    let ticket_key = root_dir.path().join("private/ticket.key");
+    fs::create_dir_all(public_dir.join("mirror.lock")).unwrap();
+    assert!(matches!(
+        MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            keys.identity,
+            keys.mirror_signer,
+            vec![keys.ca_key.public_key().clone()],
+            None,
+        ),
+        Err(MirrorError::Io(_))
+    ));
+}

@@ -407,32 +407,14 @@ async fn pq_tls_mtls_split_listeners_and_keep_alive_shutdown() {
         "classical-only key exchange must be rejected fail-closed"
     );
 
-    // 2. Submission listener requires mTLS: PQ client WITHOUT client cert fails.
-    let tcp = TcpStream::connect(submit_addr).await.unwrap();
-    let no_cert_res = TlsConnector::from(Arc::clone(&pq_client_no_auth))
-        .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
-        .await;
-    if let Ok(stream) = no_cert_res {
-        // In TLS 1.3 the server's CertificateRequired alert can arrive on first read.
-        let handshake =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await;
-        if let Ok((mut sender, conn)) = handshake {
-            let task = tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri("/mtc/mirror/add-checkpoint")
-                .header(header::HOST, "127.0.0.1")
-                .body(Empty::<Bytes>::new())
-                .unwrap();
-            assert!(
-                sender.send_request(req).await.is_err(),
-                "mTLS submission listener must reject client without certificate"
-            );
-            task.abort();
-        }
-    }
+    // 2. Submission listener requires mTLS: PQ client WITHOUT client cert fails with CertificateRequired.
+    assert_mtls_rejected_with_alert(
+        submit_addr,
+        Arc::clone(&pq_client_no_auth),
+        rustls::AlertDescription::CertificateRequired,
+        "no client cert",
+    )
+    .await;
 
     // 3. Submission listener with valid mTLS client cert succeeds for signed landmarks.
     let cose = sign_landmarks_cose(&log_op, identity.log_origin(), b"0\n0 0\n").unwrap();
@@ -752,41 +734,22 @@ async fn daemon_split_listeners_permissions_relative_ticket_and_sigterm_drain() 
         .unwrap(),
     );
 
-    // Submission listener MUST reject unauthenticated and wrong-root clients (mTLS).
-    for (label, bad_client) in [
-        ("no client cert", Arc::clone(&public_client)),
-        ("wrong client-auth root", wrong_submit_client),
-    ] {
-        let tcp = TcpStream::connect(submit_addr).await.unwrap();
-        let failed = match TlsConnector::from(bad_client)
-            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
-            .await
-        {
-            Err(_) => true,
-            Ok(tls) => {
-                match hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls)).await
-                {
-                    Err(_) => true,
-                    Ok((mut sender, conn)) => {
-                        let conn_task = tokio::spawn(conn);
-                        let req = Request::builder()
-                            .method(Method::POST)
-                            .uri("/mtc/mirror/landmarks")
-                            .header(http::header::HOST, "127.0.0.1")
-                            .body(Full::new(Bytes::new()))
-                            .unwrap();
-                        let resp_res = sender.send_request(req).await;
-                        conn_task.abort();
-                        resp_res.is_err()
-                    }
-                }
-            }
-        };
-        assert!(
-            failed,
-            "submit mTLS listener must reject {label} with TLS alert"
-        );
-    }
+    // Submission listener MUST reject unauthenticated (CertificateRequired) and
+    // wrong-root (UnknownCA) clients with exact TLS mTLS alerts.
+    assert_mtls_rejected_with_alert(
+        submit_addr,
+        Arc::clone(&public_client),
+        rustls::AlertDescription::CertificateRequired,
+        "no client cert",
+    )
+    .await;
+    assert_mtls_rejected_with_alert(
+        submit_addr,
+        wrong_submit_client,
+        rustls::AlertDescription::UnknownCA,
+        "wrong client-auth root",
+    )
+    .await;
 
     // Public listener MUST return 404 for every POST /mtc/mirror/* route.
     for path in [
@@ -866,5 +829,91 @@ async fn daemon_split_listeners_permissions_relative_ticket_and_sigterm_drain() 
     assert!(
         exit_status.success(),
         "activity-mtcd must exit 0 after SIGTERM graceful drain, got {exit_status:?}"
+    );
+}
+
+fn error_has_tls_alert(
+    err: &(dyn std::error::Error + 'static),
+    expected: rustls::AlertDescription,
+) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(rustls::Error::AlertReceived(alert)) = e.downcast_ref::<rustls::Error>()
+            && *alert == expected
+        {
+            return true;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && error_has_tls_alert(inner, expected)
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+async fn assert_mtls_rejected_with_alert(
+    addr: SocketAddr,
+    client: Arc<ClientConfig>,
+    expected_alert: rustls::AlertDescription,
+    label: &str,
+) {
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .expect("tcp connect timeout")
+        .expect("tcp connect must succeed before mTLS alert");
+    let tls_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        TlsConnector::from(client).connect(ServerName::try_from("127.0.0.1").unwrap(), tcp),
+    )
+    .await
+    .expect("tls connect timeout");
+    let saw_expected_alert = match tls_res {
+        Err(err) => error_has_tls_alert(&err, expected_alert),
+        Ok(tls) => {
+            // In TLS 1.3 the server validates the client's Certificate/CertificateVerify
+            // after sending ServerFinished, so the fatal mTLS alert arrives during the
+            // first read on the HTTP/1.1 connection driver.
+            let (mut sender, conn) = tokio::time::timeout(
+                Duration::from_secs(5),
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls)),
+            )
+            .await
+            .expect("h1 handshake timeout")
+            .expect("h1 handshake");
+            let conn_task = tokio::spawn(conn);
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/mtc/mirror/landmarks")
+                .header(header::HOST, "127.0.0.1")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let resp_res = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
+                .await
+                .expect("send_request timeout");
+            assert!(
+                resp_res.is_err(),
+                "submit mTLS listener unexpectedly returned HTTP response for {label}"
+            );
+            let conn_res = tokio::time::timeout(Duration::from_secs(5), conn_task)
+                .await
+                .expect("conn driver timeout")
+                .expect("conn task join");
+            let resp_is_alert = resp_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| error_has_tls_alert(e, expected_alert));
+            let conn_is_alert = conn_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| error_has_tls_alert(e, expected_alert));
+            resp_is_alert || conn_is_alert
+        }
+    };
+    assert!(
+        saw_expected_alert,
+        "submit mTLS listener must reject {label} with TLS alert {expected_alert:?}"
     );
 }
