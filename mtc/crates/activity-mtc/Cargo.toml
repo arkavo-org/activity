@@ -3,6 +3,7 @@ name = "activity-mtc"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "MTC issuance-log mirror, mirror cosigner and landmark publication for activity"
