@@ -1,5 +1,7 @@
 # activity
 
+This repository is Arkavo's activity log for activity.arkavo.net: a CNSA 2.0 transparency log with SHA-384 tree hashes and ML-DSA-87 signed checkpoints. Separately, its mtc/ directory holds activity-mtcd, the tlog-mirror and cosigner for the issuance log of Arkavo MTC, Arkavo's experimental post-quantum Merkle Tree Certificate (MTC) authority in [certificate-authority](https://github.com/arkavo-org/certificate-authority), whose ACME front end is [registration-authority](https://github.com/arkavo-org/registration-authority). Merkle Tree Certificates are specified in draft-ietf-plants-merkle-tree-certs-09 from the IETF [PLANTS (PKI, Logs, And Tree Signatures) working group](https://datatracker.ietf.org/wg/plants/about/).
+
 Post-quantum (CNSA 2.0) activity transparency log and policy enforcement point (PEP) for `activity.arkavo.net`.
 
 - **Log:** C2SP tlog-tiles on disk with **SHA-384** tree hashes and **ML-DSA-87** signed checkpoints.
