@@ -3,6 +3,7 @@ name = "pkcs11-test-token"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 description = "Test-only in-memory PKCS#11 v2.40 + ML-DSA token cdylib for activity-mtc Cryptoki integration tests"
 
