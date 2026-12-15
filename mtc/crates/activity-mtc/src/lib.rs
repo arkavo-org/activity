@@ -47,7 +47,7 @@ pub use mirror::MirrorHandle;
 pub use pqtls::{
     LoadedServerTls, MAX_TLS_CERT_PEM_BYTES, TlsError, build_client_config, build_server_config,
     load_cert_chain, load_cert_chain_spkis, load_root_store, load_server_tls,
-    load_server_tls_detailed, pq_provider,
+    load_server_tls_detailed, pq_provider, verify_chain_not_signed_by_client_auth_roots,
 };
 pub use signer::{
     AwsKmsConfig, AwsKmsSigner, KmsEnvelopeConfig, MockPkcs11Session, Pkcs11Config, Pkcs11Session,

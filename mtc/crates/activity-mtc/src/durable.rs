@@ -54,7 +54,8 @@ fn create_one_dir(dir: &Path, mode: Option<u32>) -> io::Result<()> {
 /// The lock stays held for the lifetime of the returned [`File`]. Fails closed
 /// with [`MirrorError::Locked`] if another mirror instance already owns `dir`,
 /// refuses non-regular files at `mirror.lock`, and on Unix additionally enforces
-/// `O_NOFOLLOW | O_NONBLOCK` (refusing symlinks and FIFOs) and `mode & 0o077 == 0`.
+/// `O_NOFOLLOW` (refusing symlinks) and `mode & 0o077 == 0`. `O_NONBLOCK` only keeps
+/// the open from blocking; the regular-file check is what refuses a FIFO.
 pub(crate) fn lock_mirror_dir(dir: &Path) -> Result<File, MirrorError> {
     let lock_path = dir.join("mirror.lock");
     let mut options = OpenOptions::new();

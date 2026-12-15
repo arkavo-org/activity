@@ -20,8 +20,8 @@ use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
 
 use crate::durable::read_regular_nofollow;
 use crate::keys::{
-    KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, extract_cert_spki_der, read_private_bytes,
-    validate_ca_root_cert,
+    KeyError, MAX_PRIVATE_KEY_FILE_BYTES, MlDsaKey, MlDsaPublicKey, cert_is_signed_by,
+    extract_cert_spki_der, read_private_bytes, validate_ca_root_cert,
 };
 
 /// Maximum certificate or root bundle PEM size accepted at startup.
@@ -186,6 +186,33 @@ pub struct LoadedServerTls {
     pub extra_chain_spkis: Vec<Vec<u8>>,
     /// Client-auth trust-anchor SPKI DERs loaded from `client_auth_root` (empty if no mTLS).
     pub client_auth_root_spkis: Vec<Vec<u8>>,
+    /// The served chain, leaf first.
+    pub chain: Vec<CertificateDer<'static>>,
+}
+
+/// Refuses a server chain that a client-auth root has signed.
+///
+/// The client-auth root must be dedicated to submission clients. Comparing keys
+/// can't show that a root also issues server certificates, because served chains
+/// leave the root out, so check the signatures.
+///
+/// # Errors
+/// Fails if a root signed any certificate in `chain`, or on malformed input.
+pub fn verify_chain_not_signed_by_client_auth_roots(
+    chain: &[CertificateDer<'_>],
+    client_auth_root_spkis: &[Vec<u8>],
+) -> Result<(), TlsError> {
+    for spki in client_auth_root_spkis {
+        let root = MlDsaPublicKey::from_spki_der(spki)?;
+        for cert in chain {
+            if cert_is_signed_by(cert.as_ref(), &root)? {
+                return Err(TlsError::Validation(
+                    "submit-client-auth-root must be dedicated to clients, but it signed a server TLS certificate",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Loads a PQ-TLS 1.3 [`ServerConfig`] from `cert_path` and `key_path` (mode
@@ -252,12 +279,13 @@ pub fn load_server_tls_detailed(
         None => (None, Vec::new()),
     };
 
-    let config = build_server_config(certs, key, client_roots)?;
+    let config = build_server_config(certs.clone(), key, client_roots)?;
     Ok(LoadedServerTls {
         config: Arc::new(config),
         leaf_spki,
         extra_chain_spkis,
         client_auth_root_spkis,
+        chain: certs,
     })
 }
 
@@ -265,8 +293,9 @@ pub fn load_server_tls_detailed(
 /// `0600`, `O_NOFOLLOW`, PKCS#8 ML-DSA matching the leaf certificate SPKI),
 /// optionally enforcing mutual TLS against `client_auth_root`.
 ///
-/// Returns `(server_config, leaf_spki_der)` for startup pairwise SPKI
-/// distinctness checks.
+/// Returns `(server_config, leaf_spki_der)`. Use [`load_server_tls_detailed`] for
+/// startup identity checks: it also returns the intermediate and client-auth root
+/// keys from the same read, so they can't change between the check and the load.
 ///
 /// # Errors
 /// Fails closed on bad permissions/symlinks, non-ML-DSA keys or roots, leaf SPKI

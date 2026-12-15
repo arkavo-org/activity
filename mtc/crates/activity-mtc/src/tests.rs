@@ -4554,3 +4554,86 @@ fn validate_ca_root_cert_survives_mutation_and_agrees_with_webpki() {
     }
     assert!(compared > 0);
 }
+
+#[test]
+fn validate_ca_root_cert_checks_signature_algorithm_key_usage_and_duplicates() {
+    use crate::keys::validate_ca_root_cert;
+
+    let key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let alg = key.level().algorithm_identifier_der();
+    let spki = key.public_key().spki_der();
+    let ext = |oid_last: u8, value: &[u8]| {
+        test_der_tlv(
+            0x30,
+            &[
+                test_der_tlv(0x06, &[0x55, 0x1D, oid_last]),
+                vec![0x01, 0x01, 0xFF],
+                test_der_tlv(0x04, value),
+            ]
+            .concat(),
+        )
+    };
+    let bc = ext(0x13, &[0x30, 0x03, 0x01, 0x01, 0xFF]);
+    let build = |exts: &[Vec<u8>]| {
+        build_test_cert_der_with_raw_exts(None, &alg, &spki, &exts.concat(), 0x00, |tbs| {
+            key.sign(tbs).unwrap()
+        })
+    };
+    let refusal = |cert: &[u8]| validate_ca_root_cert(cert, true).unwrap_err().to_string();
+
+    // KeyUsage: keyCertSign | cRLSign (as arkavo-mtc-ctl issues), then without keyCertSign.
+    let cert_sign = ext(0x0F, &[0x03, 0x02, 0x01, 0x06]);
+    let good = build(&[bc.clone(), cert_sign.clone()]);
+    assert_eq!(validate_ca_root_cert(&good, true).unwrap(), spki);
+    for usage in [[0x03, 0x02, 0x07, 0x80], [0x03, 0x02, 0x01, 0x02]] {
+        let err = refusal(&build(&[bc.clone(), ext(0x0F, &usage)]));
+        assert!(err.contains("keyCertSign"), "{err}");
+    }
+    let err = refusal(&build(&[bc.clone(), cert_sign.clone(), cert_sign]));
+    assert!(err.contains("duplicate X.509 extension"), "{err}");
+
+    // A different signature algorithm outside TBSCertificate (last arc of its OID).
+    let mut outer_differs = good;
+    let sig_bit_string = 4 + 1 + key.level().signature_len();
+    let arc = outer_differs.len() - sig_bit_string - 1;
+    outer_differs[arc] ^= 0x01;
+    let err = refusal(&outer_differs);
+    assert!(err.contains("signature algorithms differ"), "{err}");
+
+    // An ML-DSA key certified by a classical signature, then a signature of the wrong size.
+    let ecdsa_with_sha256 = [
+        0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02,
+    ];
+    let classical = build_test_cert_der(&ecdsa_with_sha256, &spki, Some(true), None, |_| {
+        vec![0x30; 70]
+    });
+    let err = refusal(&classical);
+    assert!(err.contains("must be signed with ML-DSA"), "{err}");
+    let short = build_test_cert_der(&alg, &spki, Some(true), None, |_| vec![0x42]);
+    let err = refusal(&short);
+    assert!(err.contains("signatureValue length"), "{err}");
+}
+
+#[test]
+fn server_chain_signed_by_a_client_auth_root_is_refused() {
+    use crate::pqtls::verify_chain_not_signed_by_client_auth_roots;
+
+    let root = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let other = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let leaf = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+    let chain = [build_test_cert_der(
+        &root.level().algorithm_identifier_der(),
+        &leaf.public_key().spki_der(),
+        Some(false),
+        None,
+        |tbs| root.sign(tbs).unwrap(),
+    )
+    .into()];
+    let spki = |key: &MlDsaKey| key.public_key().spki_der();
+    assert!(verify_chain_not_signed_by_client_auth_roots(&chain, &[]).is_ok());
+    assert!(verify_chain_not_signed_by_client_auth_roots(&chain, &[spki(&other)]).is_ok());
+    let err = verify_chain_not_signed_by_client_auth_roots(&chain, &[spki(&other), spki(&root)])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dedicated to clients"), "{err}");
+}

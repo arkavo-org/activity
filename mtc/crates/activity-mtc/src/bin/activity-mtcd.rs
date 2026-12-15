@@ -21,6 +21,7 @@ use activity_mtc::{
     SignerBackend, SignerConfig, SignerError, SignerRole, TlsError, check_open_file_hardened,
     check_private_dir_permissions, ensure_path_outside_dir, load_server_tls_detailed, open_signer,
     require_distinct_spkis, serve_http_until, serve_tls_until,
+    verify_chain_not_signed_by_client_auth_roots,
 };
 use clap::Parser;
 use rustls::ServerConfig;
@@ -1061,6 +1062,15 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
         spki_checks.push((label.as_str(), spki));
     }
     require_distinct_spkis(spki_checks)?;
+    if let Some(submit) = &submit_tls_loaded {
+        let public = public_loaded.as_ref().and_then(|(_, tls)| tls.as_ref());
+        for server in [Some(submit), public].into_iter().flatten() {
+            verify_chain_not_signed_by_client_auth_roots(
+                &server.chain,
+                &submit.client_auth_root_spkis,
+            )?;
+        }
+    }
 
     let handle = MirrorHandle::open(
         &resolved.dir,
@@ -1560,6 +1570,10 @@ mod tests {
     }
 
     fn write_minimal_ca_root_cert_pem(path: &Path, key: &MlDsaKey) {
+        write_minimal_ca_cert_pem_issued_by(path, key, key);
+    }
+
+    fn write_minimal_ca_cert_pem_issued_by(path: &Path, key: &MlDsaKey, issuer: &MlDsaKey) {
         fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
             let mut out = vec![tag];
             if value.len() < 0x80 {
@@ -1575,7 +1589,7 @@ mod tests {
             out
         }
 
-        let alg_id = key.level().algorithm_identifier_der();
+        let alg_id = issuer.level().algorithm_identifier_der();
         let bc_ext = der_tlv(
             0x30,
             &[
@@ -1612,7 +1626,7 @@ mod tests {
         tbs_inner.extend_from_slice(&der_tlv(0xA3, &der_tlv(0x30, &bc_ext)));
 
         let tbs = der_tlv(0x30, &tbs_inner);
-        let sig = key.sign(&tbs).unwrap();
+        let sig = issuer.sign(&tbs).unwrap();
         let mut sig_bits = Vec::with_capacity(1 + sig.len());
         sig_bits.push(0x00);
         sig_bits.extend_from_slice(&sig);
@@ -2307,6 +2321,48 @@ kms_base64_output = true
             open_runtime(&resolved_collide),
             Err(StartupError::Signer(SignerError::SharedSpki { .. }))
         ));
+
+        // A client-auth root that issued a served certificate is refused on either
+        // listener, even though no key appears twice.
+        let issuing_root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+        let issuing_root = dir.path().join("issuing-root.pem");
+        write_minimal_ca_root_cert_pem(&issuing_root, &issuing_root_key);
+        for (cert, key_path) in [(&submit_cert, &submit_key), (&public_cert, &public_key)] {
+            let original = fs::read(cert).unwrap();
+            let key = MlDsaKey::load_pem_file(key_path).unwrap();
+            write_minimal_ca_cert_pem_issued_by(cert, &key, &issuing_root_key);
+            let args = Args::try_parse_from([
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-key",
+                mirror_path.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--public-listen",
+                "127.0.0.1:8700",
+                "--submit-cert",
+                submit_cert.to_str().unwrap(),
+                "--submit-key",
+                submit_key.to_str().unwrap(),
+                "--submit-client-auth-root",
+                issuing_root.to_str().unwrap(),
+                "--public-cert",
+                public_cert.to_str().unwrap(),
+                "--public-key",
+                public_key.to_str().unwrap(),
+                "--dev-mode",
+            ])
+            .unwrap();
+            let resolved_issuer = resolve_config(&args, &MirrorFileConfig::default()).unwrap();
+            assert!(matches!(
+                open_runtime(&resolved_issuer),
+                Err(StartupError::Tls(TlsError::Validation(msg))) if msg.contains("dedicated to clients")
+            ));
+            fs::write(cert, original).unwrap();
+        }
 
         // Loose permissions or symlink on TLS private key -> refused.
         #[cfg(unix)]

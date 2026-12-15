@@ -897,44 +897,22 @@ async fn assert_mtls_rejected_with_alert(
     .expect("tls connect timeout");
     let saw_expected_alert = match tls_res {
         Err(err) => error_has_tls_alert(&err, expected_alert),
-        Ok(tls) => {
+        Ok(mut tls) => {
             // In TLS 1.3 the server validates the client's Certificate/CertificateVerify
-            // after sending ServerFinished, so the fatal mTLS alert arrives during the
-            // first read on the HTTP/1.1 connection driver.
-            let (mut sender, conn) = tokio::time::timeout(
+            // after sending ServerFinished, so the fatal mTLS alert arrives on the first
+            // read. Send nothing first: bytes the server never reads make its kernel
+            // answer with a TCP reset, which can discard the alert.
+            let mut byte = [0u8; 1];
+            let mut buf = tokio::io::ReadBuf::new(&mut byte);
+            let read = tokio::time::timeout(
                 Duration::from_secs(5),
-                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls)),
+                std::future::poll_fn(|cx| {
+                    tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut tls), cx, &mut buf)
+                }),
             )
             .await
-            .expect("h1 handshake timeout")
-            .expect("h1 handshake");
-            let conn_task = tokio::spawn(conn);
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri("/mtc/mirror/landmarks")
-                .header(header::HOST, "127.0.0.1")
-                .body(Empty::<Bytes>::new())
-                .unwrap();
-            let resp_res = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
-                .await
-                .expect("send_request timeout");
-            assert!(
-                resp_res.is_err(),
-                "submit mTLS listener unexpectedly returned HTTP response for {label}"
-            );
-            let conn_res = tokio::time::timeout(Duration::from_secs(5), conn_task)
-                .await
-                .expect("conn driver timeout")
-                .expect("conn task join");
-            let resp_is_alert = resp_res
-                .as_ref()
-                .err()
-                .is_some_and(|e| error_has_tls_alert(e, expected_alert));
-            let conn_is_alert = conn_res
-                .as_ref()
-                .err()
-                .is_some_and(|e| error_has_tls_alert(e, expected_alert));
-            resp_is_alert || conn_is_alert
+            .expect("tls read timeout");
+            read.is_err_and(|err| error_has_tls_alert(&err, expected_alert))
         }
     };
     assert!(
