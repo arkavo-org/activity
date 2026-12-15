@@ -1009,30 +1009,23 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     };
     let submit_mtls = !client_auth_root_spkis.is_empty();
 
-    let submit_chain_spkis: Vec<(String, Vec<u8>)> = match &submit_tls_loaded {
-        Some(loaded) => loaded
-            .extra_chain_spkis
-            .iter()
-            .enumerate()
-            .map(|(i, spki)| (format!("submit-tls-chain[{i}]"), spki.clone()))
-            .collect(),
-        None => Vec::new(),
-    };
-    // Distinct submit and public leaf certificates may legitimately share the
-    // same server-TLS intermediate CA. Deduplicate identical intermediate SPKIs
-    // across the two server listeners while still checking every intermediate
-    // against both leaf keys, submit-client-auth-root, and all signing keys
-    // (as well as duplicates within a single listener's chain).
-    let public_chain_spkis: Vec<(String, Vec<u8>)> = match &public_loaded {
-        Some((_, Some(loaded))) => loaded
-            .extra_chain_spkis
-            .iter()
-            .enumerate()
-            .filter(|(_, spki)| !submit_chain_spkis.iter().any(|(_, s)| s == *spki))
-            .map(|(i, spki)| (format!("public-tls-chain[{i}]"), spki.clone()))
-            .collect(),
-        _ => Vec::new(),
-    };
+    // Server-TLS intermediates are one role. The same key may legitimately appear
+    // more than once: both listeners can share an issuing CA, and a chain can
+    // carry cross-signed certificates for one key during a CA migration. Record
+    // each intermediate key once, then check it against every other role.
+    let mut tls_chain_spkis: Vec<(String, &[u8])> = Vec::new();
+    let public_tls_loaded = public_loaded.as_ref().and_then(|(_, tls)| tls.as_ref());
+    for (listener, loaded) in [
+        ("submit", submit_tls_loaded.as_ref()),
+        ("public", public_tls_loaded),
+    ] {
+        let spkis = loaded.map_or(&[][..], |tls| tls.extra_chain_spkis.as_slice());
+        for (i, spki) in spkis.iter().enumerate() {
+            if !tls_chain_spkis.iter().any(|(_, seen)| *seen == spki) {
+                tls_chain_spkis.push((format!("{listener}-tls-chain[{i}]"), spki));
+            }
+        }
+    }
 
     // Enforce pairwise SPKI distinctness across all configured identities:
     // mirror cosigner, all CA verifying keys, optional log-operator, submit TLS
@@ -1046,10 +1039,7 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     let log_op_spki = log_operator_key.as_ref().map(MlDsaPublicKey::spki_der);
 
     let mut spki_checks: Vec<(&str, &[u8])> = Vec::with_capacity(
-        4 + ca_spkis.len()
-            + client_auth_root_spkis.len()
-            + submit_chain_spkis.len()
-            + public_chain_spkis.len(),
+        4 + ca_spkis.len() + client_auth_root_spkis.len() + tls_chain_spkis.len(),
     );
     spki_checks.push(("mirror-cosigner", mirror_spki.as_slice()));
     for (label, spki) in &ca_spkis {
@@ -1061,17 +1051,14 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     if let Some(loaded) = &submit_tls_loaded {
         spki_checks.push(("submit-tls-leaf", loaded.leaf_spki.as_slice()));
     }
-    for (label, spki) in &submit_chain_spkis {
-        spki_checks.push((label.as_str(), spki.as_slice()));
-    }
     for (label, spki) in &client_auth_root_spkis {
         spki_checks.push((label.as_str(), spki.as_slice()));
     }
     if let Some((_, Some(loaded))) = &public_loaded {
         spki_checks.push(("public-tls-leaf", loaded.leaf_spki.as_slice()));
     }
-    for (label, spki) in &public_chain_spkis {
-        spki_checks.push((label.as_str(), spki.as_slice()));
+    for (label, spki) in &tls_chain_spkis {
+        spki_checks.push((label.as_str(), spki));
     }
     require_distinct_spkis(spki_checks)?;
 
@@ -2219,20 +2206,24 @@ kms_base64_output = true
         open_runtime(&resolved).unwrap();
 
         // Distinct submit and public leaf certificates sharing the same server-TLS
-        // intermediate CA succeed, while colliding that intermediate with
+        // intermediate CA succeed, as do two certificates for that intermediate's
+        // key in one chain (cross-signing), while colliding that intermediate with
         // --submit-client-auth-root fails closed with SharedSpki.
         let shared_inter_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
         let shared_inter_path = dir.path().join("shared-inter.pem");
         write_minimal_ca_root_cert_pem(&shared_inter_path, &shared_inter_key);
         let shared_inter_pem = fs::read_to_string(&shared_inter_path).unwrap();
+        let cross_signed_path = dir.path().join("cross-signed-inter.pem");
+        write_minimal_ca_root_cert_pem(&cross_signed_path, &shared_inter_key);
+        let cross_signed_pem = fs::read_to_string(&cross_signed_path).unwrap();
+        assert_ne!(shared_inter_pem, cross_signed_pem);
         let submit_chain = dir.path().join("submit-chain.cert.pem");
         let public_chain = dir.path().join("public-chain.cert.pem");
         fs::write(
             &submit_chain,
             format!(
-                "{}{}",
+                "{}{shared_inter_pem}{cross_signed_pem}",
                 fs::read_to_string(&submit_cert).unwrap(),
-                shared_inter_pem
             ),
         )
         .unwrap();
