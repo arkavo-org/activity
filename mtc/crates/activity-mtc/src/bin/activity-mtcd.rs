@@ -19,8 +19,9 @@ use activity_mtc::{
     MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS, MAX_SUBMIT_CONNECTIONS, MirrorError,
     MirrorFileConfig, MirrorHandle, MirrorIdentity, MlDsaLevel, MlDsaPublicKey, Pkcs11Config,
     SignerBackend, SignerConfig, SignerError, SignerRole, TlsError, check_open_file_hardened,
-    check_private_dir_permissions, ensure_path_outside_dir, load_cert_chain_spkis, load_server_tls,
-    open_signer, require_distinct_spkis, serve_http_until, serve_tls_until,
+    check_private_dir_permissions, ensure_path_outside_dir, load_server_tls_detailed, open_signer,
+    require_distinct_spkis, serve_http_until, serve_tls_until,
+    verify_chain_not_signed_by_client_auth_roots,
 };
 use clap::Parser;
 use rustls::ServerConfig;
@@ -979,7 +980,7 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     };
 
     let submit_tls_loaded = match &resolved.submit_tls {
-        Some(paths) => Some(load_server_tls(
+        Some(paths) => Some(load_server_tls_detailed(
             &paths.cert,
             &paths.key,
             paths.client_auth_root.as_deref(),
@@ -990,7 +991,7 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     let public_loaded = match &resolved.public_listener {
         Some(cfg) => {
             let tls_loaded = match &cfg.tls {
-                Some(paths) => Some(load_server_tls(&paths.cert, &paths.key, None)?),
+                Some(paths) => Some(load_server_tls_detailed(&paths.cert, &paths.key, None)?),
                 None => None,
             };
             Some((cfg.addr, tls_loaded))
@@ -998,22 +999,38 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
         None => None,
     };
 
-    let client_auth_root_spkis: Vec<(String, Vec<u8>)> = match &resolved.submit_tls {
-        Some(paths) => match &paths.client_auth_root {
-            Some(root_path) => load_cert_chain_spkis(root_path)?
-                .into_iter()
-                .enumerate()
-                .map(|(i, spki)| (format!("submit-client-auth-root[{i}]"), spki))
-                .collect(),
-            None => Vec::new(),
-        },
+    let client_auth_root_spkis: Vec<(String, Vec<u8>)> = match &submit_tls_loaded {
+        Some(loaded) => loaded
+            .client_auth_root_spkis
+            .iter()
+            .enumerate()
+            .map(|(i, spki)| (format!("submit-client-auth-root[{i}]"), spki.clone()))
+            .collect(),
         None => Vec::new(),
     };
     let submit_mtls = !client_auth_root_spkis.is_empty();
 
+    // Server-TLS intermediates are one role. The same key may legitimately appear
+    // more than once: both listeners can share an issuing CA, and a chain can
+    // carry cross-signed certificates for one key during a CA migration. Record
+    // each intermediate key once, then check it against every other role.
+    let mut tls_chain_spkis: Vec<(String, &[u8])> = Vec::new();
+    let public_tls_loaded = public_loaded.as_ref().and_then(|(_, tls)| tls.as_ref());
+    for (listener, loaded) in [
+        ("submit", submit_tls_loaded.as_ref()),
+        ("public", public_tls_loaded),
+    ] {
+        let spkis = loaded.map_or(&[][..], |tls| tls.extra_chain_spkis.as_slice());
+        for (i, spki) in spkis.iter().enumerate() {
+            if !tls_chain_spkis.iter().any(|(_, seen)| *seen == spki) {
+                tls_chain_spkis.push((format!("{listener}-tls-chain[{i}]"), spki));
+            }
+        }
+    }
+
     // Enforce pairwise SPKI distinctness across all configured identities:
     // mirror cosigner, all CA verifying keys, optional log-operator, submit TLS
-    // leaf, mTLS client-auth root(s), and public TLS leaf.
+    // leaf & intermediates, mTLS client-auth root(s), and public TLS leaf & intermediates.
     let mirror_spki = mirror_signer.public_key().spki_der();
     let ca_spkis: Vec<(String, Vec<u8>)> = ca_keys
         .iter()
@@ -1022,8 +1039,9 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
         .collect();
     let log_op_spki = log_operator_key.as_ref().map(MlDsaPublicKey::spki_der);
 
-    let mut spki_checks: Vec<(&str, &[u8])> =
-        Vec::with_capacity(4 + ca_spkis.len() + client_auth_root_spkis.len());
+    let mut spki_checks: Vec<(&str, &[u8])> = Vec::with_capacity(
+        4 + ca_spkis.len() + client_auth_root_spkis.len() + tls_chain_spkis.len(),
+    );
     spki_checks.push(("mirror-cosigner", mirror_spki.as_slice()));
     for (label, spki) in &ca_spkis {
         spki_checks.push((label.as_str(), spki.as_slice()));
@@ -1031,16 +1049,28 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     if let Some(spki) = &log_op_spki {
         spki_checks.push(("log-operator", spki.as_slice()));
     }
-    if let Some((_, leaf_spki)) = &submit_tls_loaded {
-        spki_checks.push(("submit-tls-leaf", leaf_spki.as_slice()));
+    if let Some(loaded) = &submit_tls_loaded {
+        spki_checks.push(("submit-tls-leaf", loaded.leaf_spki.as_slice()));
     }
     for (label, spki) in &client_auth_root_spkis {
         spki_checks.push((label.as_str(), spki.as_slice()));
     }
-    if let Some((_, Some((_, leaf_spki)))) = &public_loaded {
-        spki_checks.push(("public-tls-leaf", leaf_spki.as_slice()));
+    if let Some((_, Some(loaded))) = &public_loaded {
+        spki_checks.push(("public-tls-leaf", loaded.leaf_spki.as_slice()));
+    }
+    for (label, spki) in &tls_chain_spkis {
+        spki_checks.push((label.as_str(), spki));
     }
     require_distinct_spkis(spki_checks)?;
+    if let Some(submit) = &submit_tls_loaded {
+        let public = public_loaded.as_ref().and_then(|(_, tls)| tls.as_ref());
+        for server in [Some(submit), public].into_iter().flatten() {
+            verify_chain_not_signed_by_client_auth_roots(
+                &server.chain,
+                &submit.client_auth_root_spkis,
+            )?;
+        }
+    }
 
     let handle = MirrorHandle::open(
         &resolved.dir,
@@ -1054,11 +1084,11 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     Ok(OpenedRuntime {
         handle,
         listen: resolved.listen,
-        submit_tls: submit_tls_loaded.map(|(cfg, _)| cfg),
+        submit_tls: submit_tls_loaded.map(|loaded| loaded.config),
         submit_mtls,
         public_listener: public_loaded.map(|(addr, tls)| OpenedPublicListener {
             addr,
-            tls: tls.map(|(cfg, _)| cfg),
+            tls: tls.map(|loaded| loaded.config),
         }),
         admin_listen: resolved.admin_listen,
         shutdown_timeout: resolved.shutdown_timeout,
@@ -1500,17 +1530,103 @@ mod tests {
         }
 
         let alg_id = key.level().algorithm_identifier_der();
+        let dn = der_tlv(
+            0x30,
+            &der_tlv(
+                0x31,
+                &der_tlv(
+                    0x30,
+                    &[
+                        0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x09, b't', b'e', b's', b't', b'-',
+                        b'r', b'o', b'o', b't',
+                    ],
+                ),
+            ),
+        );
+        let mut validity_inner = der_tlv(0x17, b"250101000000Z");
+        validity_inner.extend_from_slice(&der_tlv(0x17, b"350101000000Z"));
+        let validity = der_tlv(0x30, &validity_inner);
         let mut tbs_inner = Vec::new();
         tbs_inner.extend_from_slice(&der_tlv(0xA0, &[0x02, 0x01, 0x02]));
         tbs_inner.extend_from_slice(&[0x02, 0x01, 0x01]);
         tbs_inner.extend_from_slice(&alg_id);
-        tbs_inner.extend_from_slice(&[0x30, 0x00]);
-        tbs_inner.extend_from_slice(&[0x30, 0x00]);
-        tbs_inner.extend_from_slice(&[0x30, 0x00]);
+        tbs_inner.extend_from_slice(&dn);
+        tbs_inner.extend_from_slice(&validity);
+        tbs_inner.extend_from_slice(&dn);
         tbs_inner.extend_from_slice(&key.public_key().spki_der());
 
         let tbs = der_tlv(0x30, &tbs_inner);
         let sig = key.sign(&tbs).unwrap();
+        let mut sig_bits = Vec::with_capacity(1 + sig.len());
+        sig_bits.push(0x00);
+        sig_bits.extend_from_slice(&sig);
+
+        let mut cert_inner = Vec::new();
+        cert_inner.extend_from_slice(&tbs);
+        cert_inner.extend_from_slice(&alg_id);
+        cert_inner.extend_from_slice(&der_tlv(0x03, &sig_bits));
+        let cert_der = der_tlv(0x30, &cert_inner);
+        fs::write(path, pem_encode("CERTIFICATE", &cert_der)).unwrap();
+    }
+
+    fn write_minimal_ca_root_cert_pem(path: &Path, key: &MlDsaKey) {
+        write_minimal_ca_cert_pem_issued_by(path, key, key);
+    }
+
+    fn write_minimal_ca_cert_pem_issued_by(path: &Path, key: &MlDsaKey, issuer: &MlDsaKey) {
+        fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if value.len() < 0x80 {
+                out.push(u8::try_from(value.len()).unwrap());
+            } else if value.len() <= 0xff {
+                out.push(0x81);
+                out.push(u8::try_from(value.len()).unwrap());
+            } else {
+                out.push(0x82);
+                out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+            }
+            out.extend_from_slice(value);
+            out
+        }
+
+        let alg_id = issuer.level().algorithm_identifier_der();
+        let bc_ext = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+                vec![0x01, 0x01, 0xFF],
+                der_tlv(0x04, &der_tlv(0x30, &[0x01, 0x01, 0xFF])),
+            ]
+            .concat(),
+        );
+        let dn = der_tlv(
+            0x30,
+            &der_tlv(
+                0x31,
+                &der_tlv(
+                    0x30,
+                    &[
+                        0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x09, b't', b'e', b's', b't', b'-',
+                        b'r', b'o', b'o', b't',
+                    ],
+                ),
+            ),
+        );
+        let mut validity_inner = der_tlv(0x17, b"250101000000Z");
+        validity_inner.extend_from_slice(&der_tlv(0x17, b"350101000000Z"));
+        let validity = der_tlv(0x30, &validity_inner);
+        let mut tbs_inner = Vec::new();
+        tbs_inner.extend_from_slice(&der_tlv(0xA0, &[0x02, 0x01, 0x02]));
+        tbs_inner.extend_from_slice(&[0x02, 0x01, 0x01]);
+        tbs_inner.extend_from_slice(&alg_id);
+        tbs_inner.extend_from_slice(&dn);
+        tbs_inner.extend_from_slice(&validity);
+        tbs_inner.extend_from_slice(&dn);
+        tbs_inner.extend_from_slice(&key.public_key().spki_der());
+        tbs_inner.extend_from_slice(&der_tlv(0xA3, &der_tlv(0x30, &bc_ext)));
+
+        let tbs = der_tlv(0x30, &tbs_inner);
+        let sig = issuer.sign(&tbs).unwrap();
         let mut sig_bits = Vec::with_capacity(1 + sig.len());
         sig_bits.push(0x00);
         sig_bits.extend_from_slice(&sig);
@@ -2103,6 +2219,151 @@ kms_base64_output = true
         let resolved = resolve_config(&args_ok, &MirrorFileConfig::default()).unwrap();
         open_runtime(&resolved).unwrap();
 
+        // Distinct submit and public leaf certificates sharing the same server-TLS
+        // intermediate CA succeed, as do two certificates for that intermediate's
+        // key in one chain (cross-signing), while colliding that intermediate with
+        // --submit-client-auth-root fails closed with SharedSpki.
+        let shared_inter_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+        let shared_inter_path = dir.path().join("shared-inter.pem");
+        write_minimal_ca_root_cert_pem(&shared_inter_path, &shared_inter_key);
+        let shared_inter_pem = fs::read_to_string(&shared_inter_path).unwrap();
+        let cross_signed_path = dir.path().join("cross-signed-inter.pem");
+        write_minimal_ca_root_cert_pem(&cross_signed_path, &shared_inter_key);
+        let cross_signed_pem = fs::read_to_string(&cross_signed_path).unwrap();
+        assert_ne!(shared_inter_pem, cross_signed_pem);
+        let submit_chain = dir.path().join("submit-chain.cert.pem");
+        let public_chain = dir.path().join("public-chain.cert.pem");
+        fs::write(
+            &submit_chain,
+            format!(
+                "{}{shared_inter_pem}{cross_signed_pem}",
+                fs::read_to_string(&submit_cert).unwrap(),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &public_chain,
+            format!(
+                "{}{}",
+                fs::read_to_string(&public_cert).unwrap(),
+                shared_inter_pem
+            ),
+        )
+        .unwrap();
+        let dedicated_client_root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+        let dedicated_client_root = dir.path().join("dedicated-client-root.pem");
+        write_minimal_ca_root_cert_pem(&dedicated_client_root, &dedicated_client_root_key);
+
+        let args_shared_inter_ok = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_a_path.to_str().unwrap(),
+            "--log-operator-spki",
+            log_op_path.to_str().unwrap(),
+            "--public-listen",
+            "127.0.0.1:8700",
+            "--submit-cert",
+            submit_chain.to_str().unwrap(),
+            "--submit-key",
+            submit_key.to_str().unwrap(),
+            "--submit-client-auth-root",
+            dedicated_client_root.to_str().unwrap(),
+            "--public-cert",
+            public_chain.to_str().unwrap(),
+            "--public-key",
+            public_key.to_str().unwrap(),
+            "--dev-mode",
+        ])
+        .unwrap();
+        let resolved_shared_inter =
+            resolve_config(&args_shared_inter_ok, &MirrorFileConfig::default()).unwrap();
+        open_runtime(&resolved_shared_inter).unwrap();
+
+        let args_inter_collides_client_root = Args::try_parse_from([
+            "activity-mtcd",
+            "--dir",
+            public_dir.to_str().unwrap(),
+            "--private-state-dir",
+            private_dir.to_str().unwrap(),
+            "--mirror-key",
+            mirror_path.to_str().unwrap(),
+            "--ca-public",
+            ca_a_path.to_str().unwrap(),
+            "--log-operator-spki",
+            log_op_path.to_str().unwrap(),
+            "--public-listen",
+            "127.0.0.1:8700",
+            "--submit-cert",
+            submit_chain.to_str().unwrap(),
+            "--submit-key",
+            submit_key.to_str().unwrap(),
+            "--submit-client-auth-root",
+            shared_inter_path.to_str().unwrap(),
+            "--public-cert",
+            public_chain.to_str().unwrap(),
+            "--public-key",
+            public_key.to_str().unwrap(),
+            "--dev-mode",
+        ])
+        .unwrap();
+        let resolved_collide = resolve_config(
+            &args_inter_collides_client_root,
+            &MirrorFileConfig::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_runtime(&resolved_collide),
+            Err(StartupError::Signer(SignerError::SharedSpki { .. }))
+        ));
+
+        // A client-auth root that issued a served certificate is refused on either
+        // listener, even though no key appears twice.
+        let issuing_root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+        let issuing_root = dir.path().join("issuing-root.pem");
+        write_minimal_ca_root_cert_pem(&issuing_root, &issuing_root_key);
+        for (cert, key_path) in [(&submit_cert, &submit_key), (&public_cert, &public_key)] {
+            let original = fs::read(cert).unwrap();
+            let key = MlDsaKey::load_pem_file(key_path).unwrap();
+            write_minimal_ca_cert_pem_issued_by(cert, &key, &issuing_root_key);
+            let args = Args::try_parse_from([
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--mirror-key",
+                mirror_path.to_str().unwrap(),
+                "--ca-public",
+                ca_a_path.to_str().unwrap(),
+                "--public-listen",
+                "127.0.0.1:8700",
+                "--submit-cert",
+                submit_cert.to_str().unwrap(),
+                "--submit-key",
+                submit_key.to_str().unwrap(),
+                "--submit-client-auth-root",
+                issuing_root.to_str().unwrap(),
+                "--public-cert",
+                public_cert.to_str().unwrap(),
+                "--public-key",
+                public_key.to_str().unwrap(),
+                "--dev-mode",
+            ])
+            .unwrap();
+            let resolved_issuer = resolve_config(&args, &MirrorFileConfig::default()).unwrap();
+            assert!(matches!(
+                open_runtime(&resolved_issuer),
+                Err(StartupError::Tls(TlsError::Validation(msg))) if msg.contains("dedicated to clients")
+            ));
+            fs::write(cert, original).unwrap();
+        }
+
         // Loose permissions or symlink on TLS private key -> refused.
         #[cfg(unix)]
         {
@@ -2441,7 +2702,7 @@ kms_base64_output = true
         .unwrap();
         write_minimal_self_signed_ml_dsa_cert_pem(&submit_cert_path, &submit_tls_key);
         // Client-auth root reusing the mirror cosigner key must be rejected.
-        write_minimal_self_signed_ml_dsa_cert_pem(&shared_root_cert_path, &mirror_key);
+        write_minimal_ca_root_cert_pem(&shared_root_cert_path, &mirror_key);
 
         // 1. Non-loopback plaintext submission listener refused outside --dev-mode.
         let args = Args::try_parse_from([

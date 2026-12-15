@@ -809,6 +809,276 @@ pub fn extract_cert_spki_der(cert_der: &[u8]) -> Result<Vec<u8>, KeyError> {
     Ok(spki.full.to_vec())
 }
 
+/// Validates that a DER-encoded X.509 v3 certificate is a structurally valid
+/// ML-DSA CA certificate and returns its canonical SPKI DER.
+///
+/// Enforces:
+/// - Canonical DER framing for `Certificate` (`TBSCertificate`,
+///   `signatureAlgorithm`, and byte-aligned `signatureValue` `BIT STRING`) with
+///   zero trailing bytes.
+/// - An ML-DSA signature algorithm, the same inside and outside `TBSCertificate`,
+///   with a `signatureValue` of that algorithm's length. The signature itself is
+///   not verified: a root is trusted by configuration, and peers verify chains.
+/// - Explicit X.509 v3 version (`[0] INTEGER 2`).
+/// - No duplicate extensions, and `keyCertSign` in `KeyUsage` (if present).
+/// - Valid canonical ML-DSA-44/65/87 `SubjectPublicKeyInfo`.
+/// - Non-duplicate `BasicConstraints` with canonical `cA = TRUE` and canonical
+///   non-negative `pathLenConstraint` (if present).
+/// - Canonical `critical` `BOOLEAN` encoding on extensions and non-empty,
+///   non-duplicate `ExtendedKeyUsage` (RFC 5280 §4.2.1.12).
+/// - If `require_client_auth_compatible` is true and an `ExtendedKeyUsage`
+///   extension is present, it must include `id-kp-clientAuth`
+///   (`1.3.6.1.5.5.7.3.2`) and must not include `id-kp-serverAuth`
+///   (`1.3.6.1.5.5.7.3.1`) or `anyExtendedKeyUsage` (`2.5.29.37.0`).
+///
+/// # Errors
+/// Fails closed on malformed or non-canonical DER, non-v3 certificates,
+/// non-ML-DSA SPKIs, missing/false/duplicate `BasicConstraints`, empty or
+/// duplicate `ExtendedKeyUsage`, or incompatible client-auth `ExtendedKeyUsage`.
+pub fn validate_ca_root_cert(
+    cert_der: &[u8],
+    require_client_auth_compatible: bool,
+) -> Result<Vec<u8>, KeyError> {
+    const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
+    const OID_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F];
+    const OID_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
+    const OID_EKU_ANY: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
+    const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+    const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 || !cert.rest.is_empty() {
+        return Err(KeyError::Encoding("invalid X.509 Certificate SEQUENCE"));
+    }
+    let tbs_tlv = read_der_tlv(cert.value)?;
+    if tbs_tlv.tag != 0x30 {
+        return Err(KeyError::Encoding("invalid TBSCertificate SEQUENCE"));
+    }
+    let sig_alg = read_der_tlv(tbs_tlv.rest)?;
+    if sig_alg.tag != 0x30 || sig_alg.value.is_empty() {
+        return Err(KeyError::Encoding(
+            "invalid X.509 signatureAlgorithm SEQUENCE",
+        ));
+    }
+    let sig_val = read_der_tlv(sig_alg.rest)?;
+    if sig_val.tag != 0x03
+        || !sig_val.rest.is_empty()
+        || sig_val.value.len() < 2
+        || sig_val.value[0] != 0x00
+    {
+        return Err(KeyError::Encoding(
+            "invalid X.509 signatureValue BIT STRING",
+        ));
+    }
+
+    let mut tbs = tbs_tlv.value;
+    if tbs.first() != Some(&0xA0) {
+        return Err(KeyError::Encoding("CA certificate must be X.509 v3"));
+    }
+    let version = read_der_tlv(tbs)?;
+    if version.value != [0x02, 0x01, 0x02] {
+        return Err(KeyError::Encoding(
+            "CA certificate must have explicit X.509 v3 version",
+        ));
+    }
+    tbs = version.rest;
+
+    for (position, expected_tag) in [0x02u8, 0x30, 0x30, 0x30, 0x30].into_iter().enumerate() {
+        let field = read_der_tlv(tbs)?;
+        if field.tag != expected_tag {
+            return Err(KeyError::Encoding("unexpected TBSCertificate field"));
+        }
+        // RFC 5280 §4.1.1.2: tbsCertificate.signature repeats signatureAlgorithm.
+        if position == 1 && field.full != sig_alg.full {
+            return Err(KeyError::Encoding(
+                "X.509 signature algorithms differ inside and outside TBSCertificate",
+            ));
+        }
+        tbs = field.rest;
+    }
+    let sig_level = MlDsaLevel::ALL
+        .into_iter()
+        .find(|level| sig_alg.full == level.algorithm_identifier_der())
+        .ok_or(KeyError::Encoding(
+            "CA certificate must be signed with ML-DSA",
+        ))?;
+    if sig_val.value.len() != 1 + sig_level.signature_len() {
+        return Err(KeyError::Encoding("wrong ML-DSA signatureValue length"));
+    }
+    let spki = read_der_tlv(tbs)?;
+    if spki.tag != 0x30 {
+        return Err(KeyError::Encoding("invalid SubjectPublicKeyInfo SEQUENCE"));
+    }
+    let spki_der = spki.full.to_vec();
+    let _ = MlDsaPublicKey::from_spki_der(&spki_der)?;
+
+    let mut rest = spki.rest;
+    if rest.first() == Some(&0x81) {
+        rest = read_der_tlv(rest)?.rest;
+    }
+    if rest.first() == Some(&0x82) {
+        rest = read_der_tlv(rest)?.rest;
+    }
+    let mut is_ca = false;
+    let mut seen_exts: Vec<&[u8]> = Vec::new();
+    if rest.first() == Some(&0xA3) {
+        let exts_wrapper = read_der_tlv(rest)?;
+        if !exts_wrapper.rest.is_empty() {
+            return Err(KeyError::Encoding("trailing bytes after X.509 extensions"));
+        }
+        let exts_seq = read_der_tlv(exts_wrapper.value)?;
+        if exts_seq.tag != 0x30 || !exts_seq.rest.is_empty() {
+            return Err(KeyError::Encoding("invalid X.509 Extensions SEQUENCE"));
+        }
+        let mut ext_cursor = exts_seq.value;
+        while !ext_cursor.is_empty() {
+            let ext = read_der_tlv(ext_cursor)?;
+            if ext.tag != 0x30 {
+                return Err(KeyError::Encoding("invalid X.509 Extension SEQUENCE"));
+            }
+            ext_cursor = ext.rest;
+            let oid = read_der_tlv(ext.value)?;
+            if oid.tag != 0x06 || oid.value.is_empty() {
+                return Err(KeyError::Encoding("invalid X.509 Extension OID"));
+            }
+            // RFC 5280 §4.2: at most one instance of any extension.
+            if seen_exts.contains(&oid.value) {
+                return Err(KeyError::Encoding("duplicate X.509 extension"));
+            }
+            seen_exts.push(oid.value);
+            let mut ext_rest = oid.rest;
+            if ext_rest.first() == Some(&0x01) {
+                let crit = read_der_tlv(ext_rest)?;
+                // RFC 5280 / X.690 DER: critical has DEFAULT FALSE, so an
+                // explicit BOOLEAN must be canonical TRUE (0xFF).
+                if crit.value != [0xFF] {
+                    return Err(KeyError::Encoding(
+                        "non-canonical X.509 Extension critical BOOLEAN",
+                    ));
+                }
+                ext_rest = crit.rest;
+            }
+            let octets = read_der_tlv(ext_rest)?;
+            if octets.tag != 0x04 || !octets.rest.is_empty() {
+                return Err(KeyError::Encoding("invalid X.509 Extension extnValue"));
+            }
+            if oid.value == OID_BASIC_CONSTRAINTS {
+                let bc_seq = read_der_tlv(octets.value)?;
+                if bc_seq.tag != 0x30 || !bc_seq.rest.is_empty() {
+                    return Err(KeyError::Encoding("invalid BasicConstraints SEQUENCE"));
+                }
+                if bc_seq.value.is_empty() {
+                    is_ca = false;
+                } else {
+                    let first = read_der_tlv(bc_seq.value)?;
+                    let tail = if first.tag == 0x01 {
+                        if first.value == [0xFF] {
+                            is_ca = true;
+                        } else if first.value == [0x00] {
+                            is_ca = false;
+                        } else {
+                            return Err(KeyError::Encoding("non-canonical BasicConstraints cA"));
+                        }
+                        first.rest
+                    } else if first.tag == 0x02 {
+                        is_ca = false;
+                        bc_seq.value
+                    } else {
+                        return Err(KeyError::Encoding("invalid BasicConstraints field"));
+                    };
+                    if !tail.is_empty() {
+                        let pathlen = read_der_tlv(tail)?;
+                        if pathlen.tag != 0x02
+                            || !pathlen.rest.is_empty()
+                            || pathlen.value.is_empty()
+                            || (pathlen.value[0] & 0x80) != 0
+                            || (pathlen.value.len() > 1
+                                && pathlen.value[0] == 0x00
+                                && (pathlen.value[1] & 0x80) == 0)
+                        {
+                            return Err(KeyError::Encoding("invalid BasicConstraints pathLen"));
+                        }
+                    }
+                }
+            } else if oid.value == OID_KEY_USAGE {
+                let bits = read_der_tlv(octets.value)?;
+                if bits.tag != 0x03
+                    || !bits.rest.is_empty()
+                    || bits.value.len() < 2
+                    || bits.value[0] > 7
+                {
+                    return Err(KeyError::Encoding("invalid KeyUsage BIT STRING"));
+                }
+                // webpki drops KeyUsage from trust anchors, so check it here.
+                if bits.value[1] & 0x04 == 0 {
+                    return Err(KeyError::Encoding("CA KeyUsage must include keyCertSign"));
+                }
+            } else if oid.value == OID_EXTENDED_KEY_USAGE {
+                let eku_seq = read_der_tlv(octets.value)?;
+                if eku_seq.tag != 0x30 || !eku_seq.rest.is_empty() || eku_seq.value.is_empty() {
+                    return Err(KeyError::Encoding("invalid ExtendedKeyUsage SEQUENCE"));
+                }
+                let mut eku_cursor = eku_seq.value;
+                let mut has_client_auth = false;
+                let mut has_server_auth = false;
+                let mut has_any_eku = false;
+                while !eku_cursor.is_empty() {
+                    let kp = read_der_tlv(eku_cursor)?;
+                    if kp.tag != 0x06 || kp.value.is_empty() {
+                        return Err(KeyError::Encoding("invalid ExtendedKeyUsage OID"));
+                    }
+                    if kp.value == OID_EKU_CLIENT_AUTH {
+                        has_client_auth = true;
+                    } else if kp.value == OID_EKU_SERVER_AUTH {
+                        has_server_auth = true;
+                    } else if kp.value == OID_EKU_ANY {
+                        has_any_eku = true;
+                    }
+                    eku_cursor = kp.rest;
+                }
+                if require_client_auth_compatible
+                    && (has_server_auth || has_any_eku || !has_client_auth)
+                {
+                    return Err(KeyError::Encoding(
+                        "client-auth root ExtendedKeyUsage must allow clientAuth without serverAuth or anyExtendedKeyUsage",
+                    ));
+                }
+            }
+        }
+    } else if !rest.is_empty() {
+        return Err(KeyError::Encoding(
+            "unexpected trailing TBSCertificate fields",
+        ));
+    }
+
+    if !is_ca {
+        return Err(KeyError::Encoding(
+            "CA certificate must carry BasicConstraints CA:TRUE",
+        ));
+    }
+    Ok(spki_der)
+}
+
+/// Whether `cert_der` carries a valid ML-DSA signature by `issuer`.
+///
+/// # Errors
+/// Fails if the certificate framing is not canonical DER.
+pub fn cert_is_signed_by(cert_der: &[u8], issuer: &MlDsaPublicKey) -> Result<bool, KeyError> {
+    let cert = read_der_tlv(cert_der)?;
+    let tbs = read_der_tlv(cert.value)?;
+    let sig_alg = read_der_tlv(tbs.rest)?;
+    let sig_val = read_der_tlv(sig_alg.rest)?;
+    let signature = match sig_val.value.split_first() {
+        Some((0x00, signature)) if sig_val.tag == 0x03 => signature,
+        _ => {
+            return Err(KeyError::Encoding(
+                "invalid X.509 signatureValue BIT STRING",
+            ));
+        }
+    };
+    Ok(issuer.verify(tbs.full, signature).is_ok())
+}
+
 struct DerTlv<'a> {
     tag: u8,
     full: &'a [u8],

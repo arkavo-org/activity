@@ -71,7 +71,7 @@ cargo run --bin activity-verify -- log \
 
 ## Mirror the MTC CA's log (`activity-mtcd`)
 
-`mtc/` holds `activity-mtcd`, an independent [tlog-mirror](https://c2sp.org/tlog-mirror) and cosigner for Arkavo's Merkle Tree Certificate CA. It is its own Cargo workspace (`exclude = ["mtc"]`) because MTC logs hash with **SHA-256** and the crates above use **SHA-384** (`azul`'s `sha384` feature is crate-global).
+`mtc/` holds `activity-mtcd`, a [tlog-mirror](https://c2sp.org/tlog-mirror) and cosigner for Arkavo's Merkle Tree Certificate CA. Arkavo operates both the CA and this mirror, so it is not an independent witness. It is its own Cargo workspace (`exclude = ["mtc"]`) because MTC logs hash with **SHA-256** and the crates above use **SHA-384** (`azul`'s `sha384` feature is crate-global).
 
 ### Features & security boundaries
 - **Pluggable cosigner backends:** `software` (`0600` ML-DSA-44 PKCS#8 PEM or legacy 32-byte seed), `kms-envelope` (AES-256-GCM sealed key with external KMS command, local KEK, or PBKDF2 passphrase), and feature-gated `pkcs11` HSM. Local-disk signers are refused outside `--dev-mode` unless `--allow-software-signer-in-production` (alias `--allow-local-signer-in-production`) is explicitly set.
