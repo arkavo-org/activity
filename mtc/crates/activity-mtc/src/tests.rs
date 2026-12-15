@@ -4280,6 +4280,28 @@ fn load_root_store_and_validate_ca_root_enforce_canonical_mldsa_ca_and_eku() {
         });
     assert!(validate_ca_root_cert(&neg_pathlen_cert, false).is_err());
 
+    // 6d2. A canonical zero pathLenConstraint, as arkavo-mtc-ctl roots carry, is accepted.
+    let zero_pathlen_ext = test_der_tlv(
+        0x30,
+        &[
+            test_der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+            vec![0x01, 0x01, 0xFF],
+            test_der_tlv(
+                0x04,
+                &test_der_tlv(0x30, &[0x01, 0x01, 0xFF, 0x02, 0x01, 0x00]),
+            ),
+        ]
+        .concat(),
+    );
+    let zero_pathlen_cert =
+        build_test_cert_der_with_raw_exts(None, &alg, &spki, &zero_pathlen_ext, 0x00, |tbs| {
+            ca_key.sign(tbs).unwrap()
+        });
+    assert_eq!(
+        validate_ca_root_cert(&zero_pathlen_cert, true).unwrap(),
+        spki
+    );
+
     // 6e. Duplicate BasicConstraints rejected.
     let dup_bc_exts = [bc_true_ext.clone(), bc_true_ext.clone()].concat();
     let dup_bc_cert =
@@ -4465,4 +4487,70 @@ fn mirror_lock_refuses_non_regular_directory_path() {
         ),
         Err(MirrorError::Io(_))
     ));
+}
+
+/// A FIFO opens successfully with `O_RDWR | O_NONBLOCK`, so only the explicit
+/// regular-file check can refuse it (a directory already fails in `open`).
+#[cfg(unix)]
+#[test]
+fn mirror_lock_refuses_fifo_by_file_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .args(["-m", "600"])
+        .arg(dir.path().join("mirror.lock"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let err = crate::durable::lock_mirror_dir(dir.path()).unwrap_err();
+    assert!(
+        matches!(&err, MirrorError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
+        "{err:?}"
+    );
+}
+
+/// The hand-written DER walk must never panic, must refuse every truncation, and
+/// must read the same public key as webpki. The SPKI distinctness checks use this
+/// walk while TLS verification uses webpki, so a disagreement would bypass them.
+#[test]
+fn validate_ca_root_cert_survives_mutation_and_agrees_with_webpki() {
+    use crate::keys::validate_ca_root_cert;
+
+    const OID_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+    let key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let cert = build_test_cert_der(
+        &key.level().algorithm_identifier_der(),
+        &key.public_key().spki_der(),
+        Some(true),
+        Some(&[OID_CLIENT_AUTH]),
+        |tbs| key.sign(tbs).unwrap(),
+    );
+    assert!(validate_ca_root_cert(&cert, true).is_ok());
+    for len in 0..cert.len() {
+        assert!(
+            validate_ca_root_cert(&cert[..len], true).is_err(),
+            "truncated to {len} bytes"
+        );
+    }
+
+    let mut compared = 0usize;
+    for at in 0..cert.len() {
+        for flip in [0x01u8, 0x80, 0xFF] {
+            let mut mutated = cert.clone();
+            mutated[at] ^= flip;
+            let Ok(spki) = validate_ca_root_cert(&mutated, true) else {
+                continue;
+            };
+            let mut roots = rustls::RootCertStore::empty();
+            if roots.add(mutated.into()).is_err() {
+                continue;
+            }
+            // webpki keeps the SPKI contents without the outer SEQUENCE header.
+            assert!(
+                spki.ends_with(roots.roots[0].subject_public_key_info.as_ref()),
+                "byte {at} ^ {flip:#04x}: SPKI differs from webpki"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 0);
 }

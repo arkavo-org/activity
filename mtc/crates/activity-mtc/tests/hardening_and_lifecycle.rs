@@ -18,7 +18,7 @@ use activity_mtc::keys::{MlDsaKey, MlDsaLevel, pem_encode};
 use activity_mtc::{
     COSE_SIGN1_MEDIA_TYPE, MAX_PUBLIC_CONNECTIONS, MAX_SUBMIT_CONNECTIONS, MirrorHandle,
     MirrorIdentity, PROMETHEUS_CONTENT_TYPE, Signer, SignerRole, SoftwareSigner,
-    build_client_config, build_server_config, load_root_store, serve_tls_until,
+    build_client_config, build_server_config, load_root_store, load_server_tls, serve_tls_until,
     sign_landmarks_cose,
 };
 use http::{Method, Request, StatusCode, header};
@@ -100,6 +100,31 @@ fn build_ca_cert(cn: &str, serial: u8, key: &MlDsaKey) -> CertificateDer<'static
     let exts = der_tlv(0xA3, &der_tlv(0x30, &[bc, ku].concat()));
 
     sign_cert(serial, &name, &name, key, key, &alg_id, &exts)
+}
+
+/// Intermediate CA with `pathLenConstraint = 0`, signed by `issuer_key`.
+fn build_intermediate_cert(
+    cn: &str,
+    serial: u8,
+    subject_key: &MlDsaKey,
+    issuer_cn: &str,
+    issuer_key: &MlDsaKey,
+) -> CertificateDer<'static> {
+    let bc = der_ext(
+        &[0x55, 0x1D, 0x13],
+        true,
+        &der_tlv(0x30, &[0x01, 0x01, 0xFF, 0x02, 0x01, 0x00]),
+    );
+    let ku = der_ext(&[0x55, 0x1D, 0x0F], true, &der_tlv(0x03, &[0x01, 0x06]));
+    sign_cert(
+        serial,
+        &der_cn_name(issuer_cn),
+        &der_cn_name(cn),
+        subject_key,
+        issuer_key,
+        &issuer_key.level().algorithm_identifier_der(),
+        &der_tlv(0xA3, &der_tlv(0x30, &[bc, ku].concat())),
+    )
 }
 
 fn build_leaf_cert(
@@ -916,4 +941,65 @@ async fn assert_mtls_rejected_with_alert(
         saw_expected_alert,
         "submit mTLS listener must reject {label} with TLS alert {expected_alert:?}"
     );
+}
+
+/// One TLS handshake over loopback, from the client's view.
+async fn tls_handshake(
+    server: Arc<rustls::ServerConfig>,
+    client: Arc<ClientConfig>,
+) -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (server_io, _) = listener.accept().await.unwrap();
+        let _ = tokio_rustls::TlsAcceptor::from(server)
+            .accept(server_io)
+            .await;
+    });
+    let client_io = TcpStream::connect(addr).await.unwrap();
+    let result = TlsConnector::from(client)
+        .connect(ServerName::try_from("localhost").unwrap(), client_io)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string());
+    server_task.await.unwrap();
+    result
+}
+
+/// A chain loaded from disk is served whole: a client that trusts only the root
+/// reaches the leaf through the intermediate, and can't without it.
+#[tokio::test]
+async fn server_chain_with_intermediate_verifies_to_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let inter_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+    let leaf_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
+    let root = build_ca_cert("chain-root", 1, &root_key);
+    let inter = build_intermediate_cert("chain-inter", 2, &inter_key, "chain-root", &root_key);
+    let leaf = build_leaf_cert("chain-leaf", 3, &leaf_key, "chain-inter", &inter_key, true);
+
+    let root_path = dir.path().join("root.pem");
+    let leaf_only = dir.path().join("leaf.pem");
+    let full_chain = dir.path().join("chain.pem");
+    let key_path = dir.path().join("leaf.key");
+    write_cert_pem(&root_path, &root);
+    write_cert_pem(&leaf_only, &leaf);
+    fs::write(
+        &full_chain,
+        format!(
+            "{}{}",
+            pem_encode("CERTIFICATE", leaf.as_ref()),
+            pem_encode("CERTIFICATE", inter.as_ref())
+        ),
+    )
+    .unwrap();
+    leaf_key.write_pem_file(&key_path).unwrap();
+
+    let client = Arc::new(build_client_config(load_root_store(&root_path).unwrap(), None).unwrap());
+    let (server, _) = load_server_tls(&full_chain, &key_path, None).unwrap();
+    tls_handshake(server, Arc::clone(&client)).await.unwrap();
+
+    let (server, _) = load_server_tls(&leaf_only, &key_path, None).unwrap();
+    let err = tls_handshake(server, client).await.unwrap_err();
+    assert!(err.contains("UnknownIssuer"), "{err}");
 }
