@@ -602,7 +602,17 @@ mod tests {
 
         // The public check includes this one: the file and its directory belong to root, but
         // the current user could point `usr` somewhere else.
-        assert!(check_hardened_file(Path::new("/usr/bin/env"), true).is_ok());
+        let env = Path::new("/usr/bin/env");
+        let modes: Vec<String> = env
+            .ancestors()
+            .filter_map(|dir| Some((dir, std::fs::symlink_metadata(dir).ok()?)))
+            .map(|(dir, meta)| format!("{} {:o} uid {}", dir.display(), meta.mode(), meta.uid()))
+            .collect();
+        assert_eq!(
+            check_hardened_file(env, true),
+            Ok(()),
+            "as uid {uid}: {modes:?}"
+        );
         if uid != 0 {
             let usr = holder.join("usr");
             symlink("/usr", &usr).expect("symlink");
