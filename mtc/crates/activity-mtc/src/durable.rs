@@ -85,11 +85,37 @@ pub(crate) fn lock_mirror_dir(dir: &Path) -> Result<File, MirrorError> {
             )));
         }
     }
+    try_lock(&file)?;
+    Ok(file)
+}
+
+#[cfg(not(test))]
+fn try_lock(file: &File) -> Result<(), MirrorError> {
     file.try_lock().map_err(|err| match err {
         TryLockError::WouldBlock => MirrorError::Locked,
         TryLockError::Error(err) => MirrorError::Io(err),
-    })?;
-    Ok(file)
+    })
+}
+
+/// The unit-test build waits a moment before reporting [`MirrorError::Locked`].
+///
+/// Tests run as threads of one process, and some start child processes. Until a
+/// child reaches `exec` it holds a copy of every open descriptor, so a lock that
+/// one test just dropped can look held to its next open. A lock that really has
+/// another owner is still refused, a quarter of a second later.
+#[cfg(test)]
+fn try_lock(file: &File) -> Result<(), MirrorError> {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(err)) => return Err(MirrorError::Io(err)),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < give_up => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(TryLockError::WouldBlock) => return Err(MirrorError::Locked),
+        }
+    }
 }
 
 /// Writes `data` to `path` so a crash leaves the previous file or the new one.
