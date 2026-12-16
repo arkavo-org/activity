@@ -22,7 +22,8 @@ use crate::error::MirrorError;
 use crate::identity::MirrorIdentity;
 use crate::keys::{KeyError, MlDsaLevel, MlDsaPublicKey, SubtreeV1Verifier};
 use crate::landmarks::{
-    LandmarkDocument, LandmarksCoseError, LandmarksTransitionError, verify_landmarks_cose,
+    LandmarkDocument, LandmarksCoseError, LandmarksTransitionError, unverified_payload,
+    verify_landmarks_cose,
 };
 use crate::metrics::{MirrorGaugeSnapshot, MirrorMetrics};
 use crate::signer::{Signer, SignerError, SignerRole, require_distinct_spkis};
@@ -45,8 +46,8 @@ use tlog_mirror::{
 };
 use tlog_tiles::{PathElem, Tile, TlogTile};
 use tlog_witness::{
-    CheckpointState, CheckpointTransitionError, MAX_CHECKPOINT_SIGNATURES,
-    parse_sign_subtree_request, serialize_add_checkpoint_response, serialize_sign_subtree_response,
+    CheckpointState, CheckpointTransitionError, parse_sign_subtree_request,
+    serialize_add_checkpoint_response, serialize_sign_subtree_response,
     validate_add_checkpoint_request, validate_checkpoint_transition,
     verify_trusted_checkpoint_signature,
 };
@@ -204,12 +205,18 @@ impl MirrorCosigner {
     }
 }
 
+/// The last accepted `COSE_Sign1` landmarks envelope, signature included.
+const LANDMARKS_FILE: &str = "landmarks.cose";
+/// Where versions up to 0.2.4 stored the landmarks text without its signature.
+const UNSIGNED_LANDMARKS_FILE: &str = "landmarks.txt";
+
 /// Lock-isolated read snapshot served on the public tile/checkpoint/landmarks
 /// listener and admin `/readyz` + `/metrics` endpoints without taking the
 /// submission mutex.
 struct PublishedSnapshot {
     checkpoint: Option<Vec<u8>>,
-    landmarks: Vec<u8>,
+    /// `None` while the stored document is not verified.
+    landmarks: Option<Vec<u8>>,
     gauges: MirrorGaugeSnapshot,
 }
 
@@ -223,8 +230,10 @@ struct Mirror {
     pending: Option<Known>,
     known: Vec<Known>,
     published: Option<Vec<u8>>,
+    /// Last stored document. A new one must be consistent with it.
     landmarks: Option<LandmarkDocument>,
-    landmarks_bytes: Vec<u8>,
+    /// Document to serve, or `None` while the stored one is not verified.
+    landmarks_bytes: Option<Vec<u8>>,
     mirror_size: u64,
     last_mirror_ts_secs: u64,
     entries: Vec<Vec<u8>>,
@@ -422,9 +431,11 @@ impl MirrorHandle {
                 return Ok(UpdateLandmarks::Equivocation);
             }
         }
-        write_durably(&mirror.dir.join("landmarks.txt"), &payload)?;
+        write_durably(&mirror.dir.join(LANDMARKS_FILE), cose_bytes)?;
+        // Ignored from now on, so a failure to remove it does no harm.
+        let _ = std::fs::remove_file(mirror.dir.join(UNSIGNED_LANDMARKS_FILE));
         mirror.landmarks = Some(doc);
-        mirror.landmarks_bytes = payload;
+        mirror.landmarks_bytes = Some(payload);
         self.refresh_snapshot(&mirror);
         Ok(UpdateLandmarks::Stored)
     }
@@ -440,7 +451,8 @@ impl MirrorHandle {
             .clone()
     }
 
-    pub(crate) fn landmarks_bytes(&self) -> Vec<u8> {
+    /// Returns the document to serve, or `None` while the stored one is not verified.
+    pub(crate) fn landmarks_bytes(&self) -> Option<Vec<u8>> {
         self.snapshot
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -473,6 +485,18 @@ impl MirrorHandle {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+}
+
+/// Parses a stored checkpoint. Versions before this check could store one with
+/// extension lines, which the signatures don't cover.
+fn persisted_checkpoint_text(note: &Note) -> Result<CheckpointText, MirrorError> {
+    let text = CheckpointText::from_bytes(note.text())?;
+    if !text.extension().is_empty() {
+        return Err(MirrorError::Corrupt(
+            "checkpoint has unsigned lines after the root hash; remove them from the file",
+        ));
+    }
+    Ok(text)
 }
 
 impl Mirror {
@@ -553,7 +577,7 @@ impl Mirror {
             known: Vec::new(),
             published: None,
             landmarks: None,
-            landmarks_bytes: EMPTY_LANDMARKS.as_bytes().to_vec(),
+            landmarks_bytes: Some(EMPTY_LANDMARKS.as_bytes().to_vec()),
             mirror_size: 0,
             last_mirror_ts_secs: 0,
             entries: Vec::new(),
@@ -563,6 +587,7 @@ impl Mirror {
             write_frontier(&mirror.dir, 0)?;
         }
         mirror.reload()?;
+        mirror.reload_landmarks(log_operator_key)?;
         Ok(mirror)
     }
 
@@ -574,7 +599,10 @@ impl Mirror {
                 .as_ref()
                 .map_or(self.mirror_size, |pending| pending.size),
             stored_entries: u64::try_from(self.entries.len()).unwrap_or(u64::MAX),
-            latest_landmark: self.landmarks.as_ref().map_or(0, |doc| doc.latest_landmark),
+            latest_landmark: match (&self.landmarks, &self.landmarks_bytes) {
+                (Some(doc), Some(_)) => doc.latest_landmark,
+                _ => 0,
+            },
         }
     }
 
@@ -590,15 +618,42 @@ impl Mirror {
         } else if let Some(known) = self.known.iter().find(|item| item.size == self.mirror_size) {
             self.pending = Some(known.clone());
         }
-        if let Some(bytes) = read_if_present(&self.dir.join("landmarks.txt"))? {
-            let doc = LandmarkDocument::parse_persisted(&bytes)
-                .map_err(|_| MirrorError::Corrupt("landmarks"))?;
-            if doc.latest_tree_size() > self.mirror_size {
-                return Err(MirrorError::Corrupt("landmarks ahead of checkpoint"));
+        Ok(())
+    }
+
+    /// Loads the stored landmarks. They are served only if `log_operator_key` signed
+    /// them. Otherwise, such as after a key change or an upgrade from a version that
+    /// stored no signature, they only limit what the next signed document may say.
+    fn reload_landmarks(
+        &mut self,
+        log_operator_key: Option<&MlDsaPublicKey>,
+    ) -> Result<(), MirrorError> {
+        let (payload, verified) = match read_if_present(&self.dir.join(LANDMARKS_FILE))? {
+            Some(cose) => {
+                let verified = log_operator_key.is_some_and(|key| {
+                    verify_landmarks_cose(&cose, self.identity.log_origin(), key).is_ok()
+                });
+                let payload = unverified_payload(&cose).ok_or(MirrorError::Corrupt("landmarks"))?;
+                (payload, verified)
             }
-            self.landmarks = Some(doc);
-            self.landmarks_bytes = bytes;
+            None => match read_if_present(&self.dir.join(UNSIGNED_LANDMARKS_FILE))? {
+                Some(text) => (text, false),
+                None => return Ok(()),
+            },
+        };
+        let doc = LandmarkDocument::parse_persisted(&payload)
+            .map_err(|_| MirrorError::Corrupt("landmarks"))?;
+        if doc.latest_tree_size() > self.mirror_size {
+            return Err(MirrorError::Corrupt("landmarks ahead of checkpoint"));
         }
+        if !verified {
+            tracing::warn!(
+                latest_landmark = doc.latest_landmark,
+                "stored landmarks are not signed by the configured log operator; not serving landmarks until the CA sends a signed document"
+            );
+        }
+        self.landmarks = Some(doc);
+        self.landmarks_bytes = verified.then_some(payload);
         Ok(())
     }
 
@@ -617,6 +672,11 @@ impl Mirror {
             Err(_) => return Ok(AddCheckpoint::BadRequest),
         };
         let (old_size, proof, checkpoint, text) = validated.into_parts();
+        // Signatures don't cover extension lines, so anyone could add them to a
+        // signed checkpoint. The CA and relying parties refuse such checkpoints.
+        if !text.extension().is_empty() {
+            return Ok(AddCheckpoint::BadRequest);
+        }
         if text.origin() != self.identity.log_origin() {
             return Ok(AddCheckpoint::UnknownOrigin);
         }
@@ -747,12 +807,17 @@ impl Mirror {
             Ok(request) => request,
             Err(_) => return Ok(SignSubtree::BadRequest),
         };
-        if request.checkpoint.signatures().len() > MAX_CHECKPOINT_SIGNATURES {
+        // tlog-witness: the reference checkpoint carries exactly one signature,
+        // and it is this mirror's.
+        if request.checkpoint.signatures().len() != 1 {
             return Ok(SignSubtree::BadRequest);
         }
         let Ok(text) = CheckpointText::from_bytes(request.checkpoint.text()) else {
             return Ok(SignSubtree::BadRequest);
         };
+        if !text.extension().is_empty() {
+            return Ok(SignSubtree::BadRequest);
+        }
         if text.origin() != self.identity.log_origin() {
             return Ok(SignSubtree::UnknownOrigin);
         }
@@ -762,8 +827,7 @@ impl Mirror {
         let Ok(subtree) = Subtree::new(request.subtree_start, request.subtree_end) else {
             return Ok(SignSubtree::BadRequest);
         };
-        // Accept any checkpoint carrying a valid mirror signature (mirror-only
-        // or CA + mirror); reject CA-only, unsigned, or forged notes with 403.
+        // Reject a CA-signed or forged note with 403.
         if verify_trusted_checkpoint_signature(&request.checkpoint, &self.mirror_list()).is_err() {
             return Ok(SignSubtree::Forbidden);
         }
@@ -847,6 +911,7 @@ impl Mirror {
 
     fn install_published(&mut self, bytes: &[u8]) -> Result<(), MirrorError> {
         let note = Note::from_bytes(bytes)?;
+        let text = persisted_checkpoint_text(&note)?;
         note.verify(&self.ca_list()).map_err(|err| match err {
             NoteError::UnverifiedNote => {
                 MirrorError::PersistedCheckpointUntrustedCa { file: "checkpoint" }
@@ -868,7 +933,6 @@ impl Mirror {
             .map(|ms| ms / 1000)
             .max()
             .unwrap_or(0);
-        let text = CheckpointText::from_bytes(note.text())?;
         if text.origin() != self.identity.log_origin() {
             return Err(MirrorError::Corrupt("checkpoint origin"));
         }
@@ -917,7 +981,7 @@ impl Mirror {
 
     fn known_from_ca_note(&self, bytes: &[u8], file: &'static str) -> Result<Known, MirrorError> {
         let note = Note::from_bytes(bytes)?;
-        let text = CheckpointText::from_bytes(note.text())?;
+        let text = persisted_checkpoint_text(&note)?;
         if text.origin() != self.identity.log_origin() {
             return Err(MirrorError::Corrupt("pending origin"));
         }
@@ -952,7 +1016,12 @@ impl Mirror {
             .open(ticket, self.identity.log_origin().as_bytes())
             .ok()?;
         let known = self.known_from_ca_note(&bytes, "ticket").ok()?;
-        (known.size == upload_end && known.size >= self.mirror_size).then_some(known)
+        // A ticket can be newer than this mirror's state, for example after a
+        // restore. The CA then has to submit that checkpoint again, with proof
+        // that it extends the pending one.
+        let pending_size = self.pending.as_ref().map_or(0, |pending| pending.size);
+        (known.size == upload_end && known.size >= self.mirror_size && known.size <= pending_size)
+            .then_some(known)
     }
 
     fn write_hash_tiles(&self, old_size: u64, new_size: u64) -> Result<(), MirrorError> {

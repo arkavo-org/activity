@@ -542,6 +542,10 @@ impl NoteVerifier for SubtreeV1Verifier {
             return false;
         };
         let timestamp = u64::from_be_bytes(ts_bytes);
+        // Zero marks a subtree signature, which makes no statement about the log.
+        if timestamp == 0 {
+            return false;
+        }
         let cosigned = build_cosigned_message(
             &self.name,
             timestamp,

@@ -18,7 +18,9 @@ use crate::signer::{Signer, SignerError, SignerRole};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pkcs11Config {
-    /// Path to the PKCS#11 provider shared library (e.g., `/usr/lib/softhsm/libsofthsm2.so`).
+    /// Absolute path to the PKCS#11 provider shared library (e.g.,
+    /// `/usr/lib/softhsm/libsofthsm2.so`). The mirror user must not be able to change it,
+    /// its directory, or a symlink to it.
     pub module_path: PathBuf,
     /// Optional numeric slot ID (alternative to `token_label`).
     #[serde(default)]
@@ -119,12 +121,24 @@ impl Pkcs11Signer {
     /// Requires the `pkcs11` Cargo feature to be enabled.
     ///
     /// # Errors
-    /// Fails closed if the `pkcs11` feature is disabled, the module or slot cannot
-    /// be opened, login fails, the key is extractable or has the wrong ML-DSA
+    /// Fails closed if the `pkcs11` feature is disabled, the mirror user could change
+    /// the module, the module or slot cannot be opened, login fails, the key is extractable or has the wrong ML-DSA
     /// parameter set, or multiple ambiguous keys match.
     #[cfg(feature = "pkcs11")]
     pub fn open(role: SignerRole, config: &Pkcs11Config) -> Result<Self, SignerError> {
-        let session = cryptoki_driver::CryptokiSession::open(role, config)?;
+        let session = cryptoki_driver::CryptokiSession::open(role, config, false)?;
+        Self::from_session(role, Box::new(session))
+    }
+
+    /// [`open`](Self::open) for tests that can't install a module owned by another user.
+    /// The module must still be read-only.
+    #[cfg(feature = "pkcs11")]
+    #[doc(hidden)]
+    pub fn open_allowing_self_owned_for_tests(
+        role: SignerRole,
+        config: &Pkcs11Config,
+    ) -> Result<Self, SignerError> {
+        let session = cryptoki_driver::CryptokiSession::open(role, config, true)?;
         Self::from_session(role, Box::new(session))
     }
 
@@ -254,6 +268,7 @@ mod cryptoki_driver {
     use zeroize::Zeroizing;
 
     use super::{Pkcs11Config, Pkcs11Session};
+    use crate::fs_guard::check_library;
     use crate::keys::{MlDsaLevel, MlDsaPublicKey, read_private_string};
     use crate::signer::{SignerError, SignerRole};
 
@@ -270,7 +285,11 @@ mod cryptoki_driver {
     }
 
     impl CryptokiSession {
-        pub(super) fn open(role: SignerRole, config: &Pkcs11Config) -> Result<Self, SignerError> {
+        pub(super) fn open(
+            role: SignerRole,
+            config: &Pkcs11Config,
+            allow_self_owned: bool,
+        ) -> Result<Self, SignerError> {
             if config.key_label.is_empty() {
                 return Err(SignerError::Backend("PKCS#11 key_label must not be empty"));
             }
@@ -289,7 +308,18 @@ mod cryptoki_driver {
                 None => None,
             };
 
-            let ctx = Pkcs11::new(&config.module_path)
+            // The module runs inside this process and sees the PIN.
+            let module_path = &config.module_path;
+            if !module_path.is_absolute() {
+                return Err(SignerError::Backend(
+                    "PKCS#11 module_path must be an absolute path",
+                ));
+            }
+            let module = check_library(module_path, allow_self_owned).map_err(|err| {
+                tracing::error!(path = %module_path.display(), error = %err.message(), "pkcs11.module_rejected");
+                SignerError::Backend(err.message())
+            })?;
+            let ctx = Pkcs11::new(&module)
                 .map_err(|_| SignerError::Backend("failed to load PKCS#11 module"))?;
             match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
                 Ok(()) | Err(CryptokiError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}

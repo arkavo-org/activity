@@ -775,8 +775,10 @@ async fn post_landmarks(
 // --- Public read-only handlers ---
 
 async fn landmarks(State(state): State<BoundedState>) -> Response {
-    let bytes = state.handle.landmarks_bytes();
-    typed(StatusCode::OK, PLAIN, Some(SHORT_CACHE), bytes)
+    match state.handle.landmarks_bytes() {
+        Some(bytes) => typed(StatusCode::OK, PLAIN, Some(SHORT_CACHE), bytes),
+        None => service_unavailable(),
+    }
 }
 
 async fn checkpoint(State(state): State<BoundedState>) -> Response {

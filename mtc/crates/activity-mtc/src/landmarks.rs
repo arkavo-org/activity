@@ -443,6 +443,12 @@ pub fn verify_landmarks_cose(
     Ok(payload.clone())
 }
 
+/// Returns the document in a stored envelope without checking its signature, so a new
+/// document can still be compared with it. Never serve the result.
+pub(crate) fn unverified_payload(cose_bytes: &[u8]) -> Option<Vec<u8>> {
+    CoseSign1::from_tagged_slice(cose_bytes).ok()?.payload
+}
+
 /// Signs exact `mtc-tlog@v0.2.0` `/landmarks` bytes into a tagged ML-DSA-87
 /// `COSE_Sign1` envelope matching `arkavo-ca`'s wire format.
 ///
