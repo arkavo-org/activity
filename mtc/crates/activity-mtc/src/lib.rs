@@ -26,7 +26,9 @@ mod tree;
 pub use config::{ConfigError, MirrorFileConfig};
 pub use durable::{check_private_dir_permissions, ensure_path_outside_dir};
 pub use error::MirrorError;
-pub use fs_guard::{FileGuardError, check_hardened_file, check_open_file_hardened};
+pub use fs_guard::{
+    FileGuardError, check_hardened_file, check_hardened_library, check_open_file_hardened,
+};
 pub use http::{
     MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS, MAX_SUBMIT_CONNECTIONS, admin_router,
     public_router, serve_http_until, serve_tls_until, submission_router,

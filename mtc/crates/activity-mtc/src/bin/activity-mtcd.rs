@@ -231,7 +231,7 @@ struct Args {
     #[arg(long)]
     submit_key: Option<PathBuf>,
 
-    /// Optional mTLS client-auth root CA PEM for the submission listener.
+    /// mTLS client-auth root CA PEM for the submission listener. Required outside `--dev-mode`.
     #[arg(long, visible_alias = "client-auth-root")]
     submit_client_auth_root: Option<PathBuf>,
 
@@ -343,13 +343,7 @@ fn run(args: Args) -> Result<(), StartupError> {
         None => (MirrorFileConfig::default(), None),
     };
     let resolved = resolve_config(&args, &file_cfg)?;
-    validate_config_file_hardening(
-        cli_dev_mode,
-        args.config.as_deref(),
-        config_meta.as_ref(),
-        &file_cfg,
-        &resolved,
-    )?;
+    validate_config_file_hardening(cli_dev_mode, args.config.as_deref(), config_meta.as_ref())?;
     let opened = open_runtime(&resolved)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -460,11 +454,6 @@ fn resolve_config(
             ));
         }
     };
-    if !dev_mode && !listen.ip().is_loopback() && submit_tls.is_none() {
-        return Err(StartupError::Validation(
-            "--listen on a non-loopback address requires --submit-cert and --submit-key outside --dev-mode",
-        ));
-    }
 
     let public_cert = args
         .public_cert
@@ -580,6 +569,17 @@ fn resolve_config(
         .clone()
         .or_else(|| file_cfg.log_operator_spki.clone());
 
+    // Loopback is no exception: any local program could submit there.
+    if !dev_mode
+        && submit_tls
+            .as_ref()
+            .is_none_or(|tls| tls.client_auth_root.is_none())
+    {
+        return Err(StartupError::Validation(
+            "--listen requires --submit-cert, --submit-key and --submit-client-auth-root outside --dev-mode, so that only the CA can submit",
+        ));
+    }
+
     Ok(ResolvedConfig {
         dir,
         ticket_key_path,
@@ -676,8 +676,6 @@ fn validate_config_file_hardening(
     cli_dev_mode: bool,
     config_path: Option<&Path>,
     config_meta: Option<&std::fs::Metadata>,
-    file_cfg: &MirrorFileConfig,
-    resolved: &ResolvedConfig,
 ) -> Result<(), StartupError> {
     // Only an explicit CLI `--dev-mode` exempts config-file hardening; TOML `dev_mode = true`
     // inside the config file itself MUST NOT disable hardening of that same file.
@@ -687,19 +685,14 @@ fn validate_config_file_hardening(
     let (Some(cfg_path), Some(meta)) = (config_path, config_meta) else {
         return Ok(());
     };
-    let requires_hardened_cfg = file_cfg.mirror_signer_aws_kms.is_some()
-        || matches!(
-            &resolved.signer,
-            SignerConfig::AwsKms(kms) if kms.endpoint_url.is_some() || kms.ca_bundle.is_some()
-        );
-    if requires_hardened_cfg && let Err(err) = check_open_file_hardened(cfg_path, meta) {
+    if let Err(err) = check_open_file_hardened(cfg_path, meta) {
         tracing::error!(
             path = %cfg_path.display(),
             error = %err.message(),
             "config_file.hardening_rejected"
         );
         return Err(StartupError::Validation(
-            "config file configuring aws-kms (or overriding endpoint_url/ca_bundle) must be hardened (non-symlink, non-writable, root/admin-owned)",
+            "outside --dev-mode, the mirror user must not be able to change the config file or its directory, and the file must not be a symlink",
         ));
     }
     Ok(())
@@ -960,6 +953,36 @@ fn ensure_all_private_files_outside_public_dir(
     Ok(())
 }
 
+/// Refuses keys and roots that the mirror checks others with inside `--dir`. Whoever can
+/// write there could otherwise replace a stored document together with the key for it.
+fn ensure_trust_files_outside_public_dir(resolved: &ResolvedConfig) -> Result<(), StartupError> {
+    let ca_public = resolved
+        .ca_public_paths
+        .iter()
+        .map(|path| ("--ca-public", path));
+    let log_operator = resolved
+        .log_operator_spki
+        .iter()
+        .map(|path| ("--log-operator-spki", path));
+    let client_root = resolved
+        .submit_tls
+        .iter()
+        .filter_map(|tls| tls.client_auth_root.as_ref())
+        .map(|path| ("--submit-client-auth-root", path));
+    for (setting, path) in ca_public.chain(log_operator).chain(client_root) {
+        match ensure_path_outside_dir(&resolved.dir, path) {
+            Err(MirrorError::PrivateFileInPublicDir(_)) => {
+                tracing::error!(setting, path = %path.display(), "trust_file.in_public_dir");
+                return Err(StartupError::Validation(
+                    "--ca-public, --log-operator-spki and --submit-client-auth-root must be outside --dir",
+                ));
+            }
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
 fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError> {
     if resolved.signer.requires_production_opt_in()
         && !resolved.dev_mode
@@ -971,6 +994,7 @@ fn open_runtime(resolved: &ResolvedConfig) -> Result<OpenedRuntime, StartupError
     }
 
     ensure_all_private_files_outside_public_dir(resolved)?;
+    ensure_trust_files_outside_public_dir(resolved)?;
 
     let mirror_signer = open_signer(SignerRole::MirrorCosigner, &resolved.signer)?;
     let ca_keys = load_ca_keys(&resolved.ca_public_paths)?;
@@ -1151,13 +1175,6 @@ async fn serve_all(opened: OpenedRuntime) -> Result<(), StartupError> {
         }
         None => None,
     };
-
-    if !submit_local_addr.ip().is_loopback() && opened.submit_tls.is_some() && !opened.submit_mtls {
-        tracing::warn!(
-            submit_listen = %submit_local_addr,
-            "submission listener bound to non-loopback address without --submit-client-auth-root mTLS"
-        );
-    }
 
     tracing::info!(
         origin = opened.handle.identity().log_origin(),
@@ -1639,8 +1656,26 @@ mod tests {
         fs::write(path, pem_encode("CERTIFICATE", &cert_der)).unwrap();
     }
 
+    /// Adds the submission TLS settings that are required outside `--dev-mode`.
+    /// Why `resolve_config` refused. A test that only asks for a refusal keeps passing when
+    /// its own check is gone and a later one refuses instead.
+    fn refusal(args: &Args, file_cfg: &MirrorFileConfig) -> String {
+        match resolve_config(args, file_cfg) {
+            Ok(_) => panic!("accepted"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    fn with_submit_mtls(mut args: Args) -> Args {
+        args.submit_cert = Some("/tmp/mtcd-certs/submit.cert.pem".into());
+        args.submit_key = Some("/tmp/mtcd-private/submit.key.pem".into());
+        args.submit_client_auth_root = Some("/tmp/mtcd-certs/client-root.pem".into());
+        args
+    }
+
     #[test]
     fn refuses_software_signer_without_dev_mode_or_production_opt_in() {
+        let none = MirrorFileConfig::default();
         let args = Args::try_parse_from([
             "activity-mtcd",
             "--dir",
@@ -1725,6 +1760,8 @@ mod tests {
                 "/tmp/mtcd-public/submit.cert.pem",
                 "--submit-key",
                 "/tmp/mtcd-private/submit.key.pem",
+                "--submit-client-auth-root",
+                "/tmp/mtcd-public/client-root.pem",
                 opt_flag,
             ])
             .unwrap();
@@ -1743,6 +1780,7 @@ ca_public_keys = ["/tmp/mtcd-public/ca.spki.pem"]
 listen = "0.0.0.0:8701"
 submit_cert = "/tmp/mtcd-public/submit.cert.pem"
 submit_key = "/tmp/mtcd-private/submit.key.pem"
+submit_client_auth_root = "/tmp/mtcd-public/client-root.pem"
 allow_local_signer_in_production = true
 "#,
         )
@@ -1764,7 +1802,9 @@ dev_mode = true
         )
         .unwrap();
         let override_off = Args::try_parse_from(["activity-mtcd", "--dev-mode=false"]).unwrap();
-        assert!(resolve_config(&override_off, &toml_dev).is_err());
+        assert!(
+            refusal(&override_off, &toml_dev).contains("--allow-software-signer-in-production")
+        );
 
         // Cross-backend conflicting flags are rejected.
         let conflicting = Args::try_parse_from([
@@ -1789,11 +1829,12 @@ dev_mode = true
             "/tmp/mtcd-public/ca.spki.pem",
         ])
         .unwrap();
-        assert!(resolve_config(&conflicting, &MirrorFileConfig::default()).is_err());
+        assert!(refusal(&conflicting, &none).contains("conflicting signer options"));
     }
 
     #[test]
     fn enforces_documentation_pen_policy_and_identity_validation() {
+        let none = MirrorFileConfig::default();
         // Default 32473.* outside --dev-mode without --allow-documentation-pen is refused.
         let doc_pen_prod = Args::try_parse_from([
             "activity-mtcd",
@@ -1830,7 +1871,11 @@ dev_mode = true
             "--allow-documentation-pen",
         ])
         .unwrap();
-        resolve_config(&doc_pen_opt_in, &MirrorFileConfig::default()).unwrap();
+        resolve_config(
+            &with_submit_mtls(doc_pen_opt_in),
+            &MirrorFileConfig::default(),
+        )
+        .unwrap();
 
         // Explicit --origin mismatching derived origin is refused.
         let bad_origin = Args::try_parse_from([
@@ -1879,10 +1924,7 @@ dev_mode = true
             "--allow-software-signer-in-production",
         ])
         .unwrap();
-        assert!(matches!(
-            resolve_config(&bad_admin, &MirrorFileConfig::default()),
-            Err(StartupError::Validation(_))
-        ));
+        assert!(refusal(&bad_admin, &none).contains("--admin-listen must bind a loopback"));
 
         // --public-listen without --public-cert/--public-key is refused outside --dev-mode.
         let public_no_tls = Args::try_parse_from([
@@ -1904,10 +1946,7 @@ dev_mode = true
             "--allow-software-signer-in-production",
         ])
         .unwrap();
-        assert!(matches!(
-            resolve_config(&public_no_tls, &MirrorFileConfig::default()),
-            Err(StartupError::Validation(_))
-        ));
+        assert!(refusal(&public_no_tls, &none).contains("--public-listen requires --public-cert"));
     }
 
     #[test]
@@ -1950,6 +1989,9 @@ dev_mode = true
         )
         .unwrap();
         write_minimal_self_signed_ml_dsa_cert_pem(&submit_cert_path, &submit_tls_key);
+        let client_root_path = dir.path().join("client-root.pem");
+        let client_root_key = MlDsaKey::generate(MlDsaLevel::L87).unwrap();
+        write_minimal_ca_root_cert_pem(&client_root_path, &client_root_key);
 
         let toml_local_pass = format!(
             r#"
@@ -1963,6 +2005,7 @@ log_operator_spki = "{}"
 listen = "0.0.0.0:8701"
 submit_cert = "{}"
 submit_key = "{}"
+submit_client_auth_root = "{}"
 
 [mirror_signer_envelope]
 envelope_path = "{}"
@@ -1975,6 +2018,7 @@ passphrase_file = "{}"
             log_op_path.display(),
             submit_cert_path.display(),
             submit_key_path.display(),
+            client_root_path.display(),
             env_path.display(),
             pass_path.display(),
         );
@@ -2026,10 +2070,11 @@ log_operator_spki = "{}"
 listen = "0.0.0.0:8701"
 submit_cert = "{}"
 submit_key = "{}"
+submit_client_auth_root = "{}"
 
 [mirror_signer_envelope]
 envelope_path = "{}"
-kms_command = "/bin/sh"
+kms_command = "{}"
 kms_args = ["-c", "cat >/dev/null && printf '%s' '{}'"]
 kms_base64_output = true
 "#,
@@ -2040,7 +2085,10 @@ kms_base64_output = true
                 log_op_path.display(),
                 submit_cert_path.display(),
                 submit_key_path.display(),
+                client_root_path.display(),
                 kms_env_path.display(),
+                // The file `/bin/sh` links to: helpers must not be symlinks.
+                fs::canonicalize("/bin/sh").unwrap().display(),
                 dek_b64,
             );
             let kms_cfg = MirrorFileConfig::from_toml_str(&toml_kms_cmd).unwrap();
@@ -2479,6 +2527,55 @@ kms_base64_output = true
             Err(StartupError::Mirror(MirrorError::PrivateFileInPublicDir(_)))
         ));
 
+        // Files the mirror checks others with inside --dir -> refused, links included.
+        let outside = ca_a_path.to_str().unwrap();
+        let inside = public_dir.join("trusted.pem");
+        fs::copy(&ca_a_path, &inside).unwrap();
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        for path in [&inside, &link] {
+            let path = path.to_str().unwrap();
+            for (ca_public, extra) in [
+                (path, &[][..]),
+                (outside, &["--ca-public", path][..]),
+                (outside, &["--log-operator-spki", path][..]),
+                (
+                    outside,
+                    &[
+                        "--submit-client-auth-root",
+                        path,
+                        "--submit-cert",
+                        outside,
+                        "--submit-key",
+                        mirror_path.to_str().unwrap(),
+                    ][..],
+                ),
+            ] {
+                let mut argv = vec![
+                    "activity-mtcd",
+                    "--dir",
+                    public_dir.to_str().unwrap(),
+                    "--private-state-dir",
+                    private_dir.to_str().unwrap(),
+                    "--mirror-key",
+                    mirror_path.to_str().unwrap(),
+                    "--ca-public",
+                    ca_public,
+                    "--dev-mode",
+                ];
+                argv.extend_from_slice(extra);
+                let args = Args::try_parse_from(&argv).unwrap();
+                let resolved = resolve_config(&args, &MirrorFileConfig::default()).unwrap();
+                assert!(
+                    matches!(
+                        open_runtime(&resolved),
+                        Err(StartupError::Validation(text)) if text.contains("outside --dir")
+                    ),
+                    "{argv:?}"
+                );
+            }
+        }
+
         // --submit-key and --public-key inside --dir -> refused.
         let tls_key = MlDsaKey::generate(MlDsaLevel::L65).unwrap();
         let in_dir_tls_key = public_dir.join("tls.key.pem");
@@ -2616,7 +2713,7 @@ kms_base64_output = true
                 ca_a_path.to_str().unwrap(),
             ],
         ] {
-            let parsed = Args::try_parse_from(args_vec).unwrap();
+            let parsed = with_submit_mtls(Args::try_parse_from(args_vec).unwrap());
             let resolved = resolve_config(&parsed, &MirrorFileConfig::default()).unwrap();
             assert!(matches!(
                 open_runtime(&resolved),
@@ -2704,7 +2801,7 @@ kms_base64_output = true
         // Client-auth root reusing the mirror cosigner key must be rejected.
         write_minimal_ca_root_cert_pem(&shared_root_cert_path, &mirror_key);
 
-        // 1. Non-loopback plaintext submission listener refused outside --dev-mode.
+        // 1. Plaintext submission listener refused outside --dev-mode.
         let args = Args::try_parse_from([
             "activity-mtcd",
             "--dir",
@@ -2726,8 +2823,50 @@ kms_base64_output = true
         .unwrap();
         assert!(matches!(
             resolve_config(&args, &MirrorFileConfig::default()),
-            Err(StartupError::Validation(msg)) if msg.contains("non-loopback")
+            Err(StartupError::Validation(msg)) if msg.contains("so that only the CA can submit")
         ));
+
+        // The same listener with TLS but no client root would accept anyone.
+        let with_tls = |extra: &[&str]| {
+            let mut argv = vec![
+                "activity-mtcd",
+                "--dir",
+                public_dir.to_str().unwrap(),
+                "--private-state-dir",
+                private_dir.to_str().unwrap(),
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1002",
+                "--mirror-key",
+                mirror_path.to_str().unwrap(),
+                "--ca-public",
+                ca_path.to_str().unwrap(),
+                "--allow-software-signer-in-production",
+                "--submit-cert",
+                submit_cert_path.to_str().unwrap(),
+                "--submit-key",
+                submit_key_path.to_str().unwrap(),
+            ];
+            argv.extend_from_slice(extra);
+            resolve_config(
+                &Args::try_parse_from(argv).unwrap(),
+                &MirrorFileConfig::default(),
+            )
+        };
+        for listen in ["0.0.0.0:8701", "127.0.0.1:8701"] {
+            assert!(matches!(
+                with_tls(&["--listen", listen]),
+                Err(StartupError::Validation(msg)) if msg.contains("so that only the CA can submit")
+            ));
+            with_tls(&[
+                "--listen",
+                listen,
+                "--submit-client-auth-root",
+                shared_root_cert_path.to_str().unwrap(),
+            ])
+            .unwrap();
+        }
 
         // 2. Excessively large --shutdown-timeout-secs refused (no Instant overflow panic).
         let args_huge_timeout = Args::try_parse_from([
@@ -2772,6 +2911,8 @@ kms_base64_output = true
             submit_cert_path.to_str().unwrap(),
             "--submit-key",
             submit_key_path.to_str().unwrap(),
+            "--submit-client-auth-root",
+            shared_root_cert_path.to_str().unwrap(),
             "--admin-listen",
             "127.0.0.1:8701",
         ])
@@ -2873,7 +3014,8 @@ kms_base64_output = true
             "--allow-documentation-pen=false",
         ])
         .unwrap();
-        let resolved_override = resolve_config(&args_override_taid, &file_cfg).unwrap();
+        let resolved_override =
+            resolve_config(&with_submit_mtls(args_override_taid), &file_cfg).unwrap();
         assert_eq!(resolved_override.identity.ca_id_dotted(), "54321.1001");
         assert_eq!(resolved_override.identity.mirror_id_dotted(), "54321.1002");
 
@@ -2907,6 +3049,7 @@ kms_base64_output = true
 
     #[test]
     fn resolves_and_hardens_aws_kms_mirror_signer() {
+        let none = MirrorFileConfig::default();
         let pin = "a".repeat(64);
         // 1. Accepted in production without --allow-software-signer-in-production.
         let prod_args = Args::try_parse_from([
@@ -2931,7 +3074,8 @@ kms_base64_output = true
             "/tmp/mtcd-public/ca.spki.pem",
         ])
         .unwrap();
-        let resolved = resolve_config(&prod_args, &MirrorFileConfig::default()).unwrap();
+        let resolved =
+            resolve_config(&with_submit_mtls(prod_args), &MirrorFileConfig::default()).unwrap();
         assert_eq!(resolved.signer.backend(), SignerBackend::AwsKms);
         assert!(!resolved.signer.requires_production_opt_in());
 
@@ -3009,7 +3153,7 @@ kms_base64_output = true
             "/tmp/mtcd-public/ca.spki.pem",
         ])
         .unwrap();
-        assert!(resolve_config(&mixed_kms_sw, &MirrorFileConfig::default()).is_err());
+        assert!(refusal(&mixed_kms_sw, &none).contains("conflicting signer options"));
 
         let mixed_sw_kms = Args::try_parse_from([
             "activity-mtcd",
@@ -3026,7 +3170,7 @@ kms_base64_output = true
             "--dev-mode",
         ])
         .unwrap();
-        assert!(resolve_config(&mixed_sw_kms, &MirrorFileConfig::default()).is_err());
+        assert!(refusal(&mixed_sw_kms, &none).contains("conflicting signer options"));
 
         // 4. Zero and out-of-range (>60) timeouts rejected.
         for bad_timeout in ["0", "61", "999999999999"] {
@@ -3054,7 +3198,7 @@ kms_base64_output = true
                 "/tmp/mtcd-public/ca.spki.pem",
             ])
             .unwrap();
-            assert!(resolve_config(&bad_args, &MirrorFileConfig::default()).is_err());
+            assert!(refusal(&bad_args, &none).contains("timeout_secs must be between 1 and 60"));
         }
 
         // 5. TOML `dev_mode = true` MUST NOT enable `allow_static_env_credentials` without CLI `--dev-mode`.
@@ -3103,10 +3247,9 @@ allow_static_env_credentials = true
             "/tmp/mtcd-public/ca.spki.pem",
         ])
         .unwrap();
-        assert!(resolve_config(&custom_ca_prod, &MirrorFileConfig::default()).is_err());
+        assert!(refusal(&custom_ca_prod, &none).contains("--allow-software-signer-in-production"));
 
-        // 7. Custom ca_bundle inside public --dir refused, and unhardened --config configuring
-        //    aws-kms or overriding endpoint_url is refused (even if TOML sets dev_mode = true!).
+        // 7. Custom ca_bundle inside public --dir refused, and so is an unhardened --config.
         let tmp = tempfile::tempdir().unwrap();
         let pub_dir = tmp.path().join("public");
         let priv_dir = tmp.path().join("private");
@@ -3148,78 +3291,16 @@ allow_static_env_credentials = true
             pub_dir.join("ca.spki.pem").to_str().unwrap(),
         ])
         .unwrap();
-        let in_pub_resolved = resolve_config(&in_pub_args, &MirrorFileConfig::default()).unwrap();
+        let in_pub_resolved =
+            resolve_config(&with_submit_mtls(in_pub_args), &MirrorFileConfig::default()).unwrap();
         assert!(ensure_all_private_files_outside_public_dir(&in_pub_resolved).is_err());
 
-        let endpoint_args = Args::try_parse_from([
-            "activity-mtcd",
-            "--dir",
-            pub_dir.to_str().unwrap(),
-            "--ticket-key",
-            priv_dir.join("ticket.key").to_str().unwrap(),
-            "--ca-trust-anchor-id",
-            "54321.1001",
-            "--mirror-trust-anchor-id",
-            "54321.1002",
-            "--mirror-signer-backend",
-            "aws-kms",
-            "--mirror-aws-kms-region",
-            "us-east-1",
-            "--mirror-aws-kms-key-id",
-            "arn:aws:kms:us-east-1:111122223333:key/mirror",
-            "--mirror-aws-kms-pinned-spki-sha256",
-            &pin,
-            "--mirror-aws-kms-endpoint-url",
-            "https://vpce-0123456789abcdef0.kms.us-east-1.vpce.amazonaws.com",
-            "--ca-public",
-            pub_dir.join("ca.spki.pem").to_str().unwrap(),
-        ])
-        .unwrap();
-        let endpoint_resolved =
-            resolve_config(&endpoint_args, &MirrorFileConfig::default()).unwrap();
-        assert!(
-            validate_config_file_hardening(
-                false,
-                Some(&cfg_file),
-                Some(&cfg_meta),
-                &MirrorFileConfig::default(),
-                &endpoint_resolved,
-            )
-            .is_err()
-        );
-        // TOML-provided [mirror_signer_aws_kms] (even with TOML dev_mode = true) is rejected
-        // on an unhardened config file unless explicit CLI --dev-mode is passed!
-        assert!(
-            validate_config_file_hardening(
-                false,
-                Some(&cfg_file),
-                Some(&cfg_meta),
-                &toml_dev_static,
-                &resolved,
-            )
-            .is_err()
-        );
-        // Explicit CLI --dev-mode permits unhardened dev config file:
-        assert!(
-            validate_config_file_hardening(
-                true,
-                Some(&cfg_file),
-                Some(&cfg_meta),
-                &toml_dev_static,
-                &resolved,
-            )
-            .is_ok()
-        );
-        // No aws-kms table and no endpoint_url/ca_bundle override: standard config file passes.
-        assert!(
-            validate_config_file_hardening(
-                false,
-                Some(&cfg_file),
-                Some(&cfg_meta),
-                &MirrorFileConfig::default(),
-                &resolved,
-            )
-            .is_ok()
-        );
+        // Any signer: only `--dev-mode` on the command line permits a config file that the
+        // mirror user can change.
+        let check =
+            |dev_mode| validate_config_file_hardening(dev_mode, Some(&cfg_file), Some(&cfg_meta));
+        assert!(check(false).is_err());
+        assert!(check(true).is_ok());
+        assert!(validate_config_file_hardening(false, None, None).is_ok());
     }
 }

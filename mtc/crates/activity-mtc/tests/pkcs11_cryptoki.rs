@@ -5,7 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use activity_mtc::keys::{KeyError, write_private_file};
@@ -74,17 +75,71 @@ fn base_config(module_path: PathBuf, pin_file: PathBuf, key_label: &str) -> Pkcs
     }
 }
 
+/// The test can't install a module owned by another user.
+fn open_test_signer(role: SignerRole, config: &Pkcs11Config) -> Result<Pkcs11Signer, SignerError> {
+    Pkcs11Signer::open_allowing_self_owned_for_tests(role, config)
+}
+
+/// Copies the test token to `dir` without write permission.
+fn read_only_test_token(dir: &Path) -> PathBuf {
+    let built = test_token_module_path();
+    let module = dir.join(built.file_name().unwrap());
+    fs::copy(&built, &module).unwrap();
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o555)).unwrap();
+    module
+}
+
+#[test]
+fn cryptoki_driver_refuses_a_module_that_others_can_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let pin_file = dir.path().join("hsm.pin");
+    write_private_file(&pin_file, b"test-pin\n").unwrap();
+    let module = read_only_test_token(dir.path());
+    let cfg = base_config(module.clone(), pin_file.clone(), "mirror-good");
+    open_test_signer(SignerRole::MirrorCosigner, &cfg).unwrap();
+
+    let refused = |result: Result<Pkcs11Signer, SignerError>, reason: &str| {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, SignerError::Backend(text) if text.contains(reason)),
+            "expected {reason:?}, got {err:?}"
+        );
+    };
+    let role = SignerRole::MirrorCosigner;
+    // Production never accepts a module owned by the current user, even a read-only one.
+    if effective_uid() != 0 {
+        refused(Pkcs11Signer::open(role, &cfg), "must not be owned");
+    }
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o777)).unwrap();
+    refused(open_test_signer(role, &cfg), "must not be group");
+    let relative = base_config("libhsm.so".into(), pin_file, "mirror-good");
+    refused(
+        Pkcs11Signer::open(role, &relative),
+        "must be an absolute path",
+    );
+}
+
+/// Effective user ID, read from a file this process creates.
+fn effective_uid() -> u32 {
+    tempfile::NamedTempFile::new()
+        .unwrap()
+        .as_file()
+        .metadata()
+        .unwrap()
+        .uid()
+}
+
 #[tokio::test]
 async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake() {
-    let module_path = test_token_module_path();
     let dir = tempfile::tempdir().unwrap();
+    let module_path = read_only_test_token(dir.path());
     let pin_file = dir.path().join("hsm.pin");
     write_private_file(&pin_file, b"test-pin\n").unwrap();
 
     // 1. Happy path via token_label + key_id_hex + 0600 pin_file + matching spki_pem.
     let mut good_cfg = base_config(module_path.clone(), pin_file.clone(), "mirror-good");
     good_cfg.key_id_hex = Some("0102".to_owned());
-    let signer = Arc::new(Pkcs11Signer::open(SignerRole::MirrorCosigner, &good_cfg).unwrap());
+    let signer = Arc::new(open_test_signer(SignerRole::MirrorCosigner, &good_cfg).unwrap());
     assert_eq!(signer.role(), SignerRole::MirrorCosigner);
     assert_eq!(signer.public_key().level(), MlDsaLevel::L44);
 
@@ -92,7 +147,7 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     let matching_spki = dir.path().join("mirror.spki.pem");
     fs::write(&matching_spki, signer.public_key().to_spki_pem()).unwrap();
     good_cfg.spki_pem = Some(matching_spki);
-    let signer_with_spki = Pkcs11Signer::open(SignerRole::MirrorCosigner, &good_cfg).unwrap();
+    let signer_with_spki = open_test_signer(SignerRole::MirrorCosigner, &good_cfg).unwrap();
     assert_eq!(signer_with_spki.public_key(), signer.public_key());
 
     let wrong_spki = dir.path().join("wrong.spki.pem");
@@ -101,7 +156,7 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     let mut bad_spki_cfg = good_cfg.clone();
     bad_spki_cfg.spki_pem = Some(wrong_spki);
     assert!(matches!(
-        Pkcs11Signer::open(SignerRole::MirrorCosigner, &bad_spki_cfg),
+        open_test_signer(SignerRole::MirrorCosigner, &bad_spki_cfg),
         Err(SignerError::Backend(_))
     ));
 
@@ -109,7 +164,7 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     let mut slot_cfg = base_config(module_path.clone(), pin_file.clone(), "mirror-good");
     slot_cfg.slot_id = Some(1);
     slot_cfg.token_label = None;
-    let slot_signer = Pkcs11Signer::open(SignerRole::MirrorCosigner, &slot_cfg).unwrap();
+    let slot_signer = open_test_signer(SignerRole::MirrorCosigner, &slot_cfg).unwrap();
     assert_eq!(slot_signer.public_key(), signer.public_key());
 
     // Wrong PIN fails closed.
@@ -117,20 +172,20 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     write_private_file(&bad_pin, b"wrong-pin").unwrap();
     let bad_pin_cfg = base_config(module_path.clone(), bad_pin, "mirror-good");
     assert!(matches!(
-        Pkcs11Signer::open(SignerRole::MirrorCosigner, &bad_pin_cfg),
+        open_test_signer(SignerRole::MirrorCosigner, &bad_pin_cfg),
         Err(SignerError::Backend(_))
     ));
 
     // Bad permissions and symlink on pin_file fail closed (0600 + O_NOFOLLOW).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         let loose_pin = dir.path().join("loose.pin");
         write_private_file(&loose_pin, b"test-pin").unwrap();
         fs::set_permissions(&loose_pin, fs::Permissions::from_mode(0o644)).unwrap();
         let loose_cfg = base_config(module_path.clone(), loose_pin, "mirror-good");
         assert!(matches!(
-            Pkcs11Signer::open(SignerRole::MirrorCosigner, &loose_cfg),
+            open_test_signer(SignerRole::MirrorCosigner, &loose_cfg),
             Err(SignerError::Key(KeyError::Permissions(_)))
         ));
 
@@ -138,7 +193,7 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
         symlink(&pin_file, &pin_link).unwrap();
         let link_cfg = base_config(module_path.clone(), pin_link, "mirror-good");
         assert!(matches!(
-            Pkcs11Signer::open(SignerRole::MirrorCosigner, &link_cfg),
+            open_test_signer(SignerRole::MirrorCosigner, &link_cfg),
             Err(SignerError::Key(KeyError::Permissions(_)))
         ));
     }
@@ -192,7 +247,7 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
         ),
     ] {
         let cfg = base_config(module_path.clone(), pin_file.clone(), label);
-        let err = Pkcs11Signer::open(SignerRole::MirrorCosigner, &cfg)
+        let err = open_test_signer(SignerRole::MirrorCosigner, &cfg)
             .expect_err(&format!("{label} must be refused"));
         assert!(
             matches!(err, SignerError::Backend(msg) if msg == expected_msg),
@@ -203,7 +258,7 @@ async fn cryptoki_driver_enforces_custody_attributes_and_signs_mirror_handshake(
     // Wrong ML-DSA parameter set (ML-DSA-87) returns SignerError::Level.
     let wrong_level_cfg = base_config(module_path, pin_file, "mirror-wrong-level");
     assert!(matches!(
-        Pkcs11Signer::open(SignerRole::MirrorCosigner, &wrong_level_cfg),
+        open_test_signer(SignerRole::MirrorCosigner, &wrong_level_cfg),
         Err(SignerError::Level {
             role: SignerRole::MirrorCosigner,
             expected: MlDsaLevel::L44,

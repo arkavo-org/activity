@@ -27,6 +27,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::fs_guard::check_hardened_file;
 use crate::keys::{MlDsaKey, MlDsaLevel, MlDsaPublicKey, read_private_bytes, write_private_file};
 use crate::signer::{Signer, SignerError, SignerRole};
 
@@ -187,39 +188,38 @@ impl CommandKmsUnwrapper {
     }
 }
 
-const STRIPPED_KMS_ENV_VARS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    "PYTHONPATH",
-    "NODE_OPTIONS",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "CDPATH",
+/// The only inherited variables a helper sees: the region or project, and where to
+/// get workload-identity credentials. Everything else is dropped, including `PATH`,
+/// static keys, endpoint overrides, proxies, loader settings, and the PKCS#11 PIN.
+const KMS_ENV_ALLOWLIST: &[&str] = &[
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_AUTHORITY_HOST",
 ];
 
 pub(crate) fn build_kms_command(
     program: &Path,
     args: &[String],
     kms_key_id: &str,
-    inherited_keys: impl IntoIterator<Item = OsString>,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Command {
     let mut cmd = Command::new(program);
-    // Strip dynamic-linker, interpreter-hook, and shell-injection variables
-    // while keeping cloud-SDK credentials/endpoints intact for operator KMS wrappers.
-    for var in STRIPPED_KMS_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    for key in inherited_keys {
-        if key.as_encoded_bytes().starts_with(b"BASH_FUNC_") {
-            cmd.env_remove(key);
-        }
-    }
+    cmd.env_clear().envs(
+        inherited
+            .into_iter()
+            .filter(|(key, _)| KMS_ENV_ALLOWLIST.iter().any(|allowed| key == allowed)),
+    );
     cmd.args(args)
         .env("ARKAVO_KMS_KEY_ID", kms_key_id)
         .stdin(Stdio::piped())
@@ -239,13 +239,12 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
                 "KMS unwrap helper program path must be absolute",
             ));
         }
+        check_hardened_file(&self.program, true).map_err(|err| {
+            tracing::error!(program = %self.program.display(), error = %err.message(), "kms_command.rejected");
+            SignerError::Backend(err.message())
+        })?;
         let deadline = Instant::now() + self.timeout;
-        let mut cmd = build_kms_command(
-            &self.program,
-            &self.args,
-            kms_key_id,
-            std::env::vars_os().map(|(k, _)| k),
-        );
+        let mut cmd = build_kms_command(&self.program, &self.args, kms_key_id, std::env::vars_os());
         let mut child = cmd
             .spawn()
             .map_err(|_| SignerError::Backend("failed to launch KMS unwrap helper"))?;

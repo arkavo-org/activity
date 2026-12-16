@@ -428,7 +428,8 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     let whole = Subtree::new(0, TREE).unwrap();
     let proof = subtree_consistency_proof(TREE, &whole, &reader).unwrap();
 
-    // CA-only, unsigned, and forged mirror notes are refused with 403.
+    // CA-only and forged mirror notes are refused with 403. Notes without exactly
+    // one signature are refused with 400.
     let ca_subtree = serialize_sign_subtree_request(0, TREE, &root, &proof, &ca_note).unwrap();
     let (status, _, _) = send(&submit, post("/mtc/mirror/sign-subtree", None, ca_subtree)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -441,7 +442,7 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
         post("/mtc/mirror/sign-subtree", None, unsigned_req),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let mut forged_blob = mirror_sigs[0].signature().to_vec();
     forged_blob[30] ^= 1;
@@ -455,8 +456,13 @@ async fn handshake_cosigns_after_entries_and_serves_both_signatures() {
     let (status, _, _) = send(&submit, post("/mtc/mirror/sign-subtree", None, forged_req)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Both mirror-only AND CA + mirror notes return 200 with a valid ML-DSA-44 subtree signature.
-    for ref_note in [&mirror_note, &dual_note] {
+    let dual_req = serialize_sign_subtree_request(0, TREE, &root, &proof, &dual_note).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/sign-subtree", None, dual_req)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The mirror-only note returns 200 with a valid ML-DSA-44 subtree signature.
+    {
+        let ref_note = &mirror_note;
         let req = serialize_sign_subtree_request(0, TREE, &root, &proof, ref_note).unwrap();
         let (status, _, body) = send(&submit, post("/mtc/mirror/sign-subtree", None, req)).await;
         assert_eq!(status, StatusCode::OK);
@@ -1004,7 +1010,7 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
     {
         let dek_b64 = STANDARD.encode(dek);
         let cmd_unwrapper = CommandKmsUnwrapper::new(
-            Path::new("/bin/sh").to_path_buf(),
+            shell(),
             vec![
                 "-c".to_owned(),
                 format!(
@@ -1022,11 +1028,8 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
         assert_eq!(signer_cmd.public_key(), mirror_key.public_key());
 
         // Non-zero exit fails closed.
-        let failing_cmd = CommandKmsUnwrapper::new(
-            Path::new("/bin/sh").to_path_buf(),
-            vec!["-c".to_owned(), "exit 1".to_owned()],
-            true,
-        );
+        let failing_cmd =
+            CommandKmsUnwrapper::new(shell(), vec!["-c".to_owned(), "exit 1".to_owned()], true);
         assert!(matches!(
             EnvelopeSealedSigner::open_with_unwrapper(
                 SignerRole::MirrorCosigner,
@@ -1037,12 +1040,9 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
         ));
 
         // Hanging helper exceeds timeout and is killed cleanly.
-        let hanging_cmd = CommandKmsUnwrapper::new(
-            Path::new("/bin/sh").to_path_buf(),
-            vec!["-c".to_owned(), "sleep 5".to_owned()],
-            true,
-        )
-        .with_timeout(std::time::Duration::from_millis(120));
+        let hanging_cmd =
+            CommandKmsUnwrapper::new(shell(), vec!["-c".to_owned(), "sleep 5".to_owned()], true)
+                .with_timeout(std::time::Duration::from_millis(120));
         assert!(matches!(
             EnvelopeSealedSigner::open_with_unwrapper(
                 SignerRole::MirrorCosigner,
@@ -1054,7 +1054,7 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
 
         // Grandchild holding stdout pipe open after parent exits 0 still respects deadline.
         let grandchild_cmd = CommandKmsUnwrapper::new(
-            Path::new("/bin/sh").to_path_buf(),
+            shell(),
             vec!["-c".to_owned(), "sleep 5 & exit 0".to_owned()],
             true,
         )
@@ -1070,7 +1070,7 @@ async fn kms_envelope_signer_passphrase_kek_and_command_unwrappers() {
 
         // Oversized stdout is rejected cleanly without unbounded allocation.
         let huge_cmd = CommandKmsUnwrapper::new(
-            Path::new("/bin/sh").to_path_buf(),
+            shell(),
             vec![
                 "-c".to_owned(),
                 "dd if=/dev/zero bs=1024 count=16 2>/dev/null".to_owned(),
@@ -2133,57 +2133,69 @@ fn envelope_and_private_file_edge_cases_fail_closed() {
         ));
     }
 
-    // KMS unwrap helper command strips loader, interpreter-hook, and BASH_FUNC_*
-    // env vars while setting ARKAVO_KMS_KEY_ID and leaving cloud-SDK vars untouched.
-    let inherited: Vec<std::ffi::OsString> = [
-        "LD_PRELOAD",
-        "LD_AUDIT",
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        "PYTHONPATH",
-        "NODE_OPTIONS",
-        "BASH_FUNC_evil%%",
-        "AWS_REGION",
+    // A helper that others can change is refused before it runs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = dir.path().join("helper");
+        let ran = dir.path().join("ran");
+        fs::write(&helper, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = EnvelopeSealedSigner::open_with_unwrapper(
+            SignerRole::MirrorCosigner,
+            &kms_env_path,
+            &CommandKmsUnwrapper::new(helper, vec![], true),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SignerError::Backend(reason) if reason.contains("must not be")),
+            "{err}"
+        );
+        assert!(!ran.exists());
+    }
+}
+
+/// `/bin/sh`, or the file it links to: helpers must not be symlinks.
+#[cfg(unix)]
+fn shell() -> std::path::PathBuf {
+    fs::canonicalize("/bin/sh").unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn kms_helper_gets_only_allowlisted_variables() {
+    let inherited = [
+        ("PATH", "/evil"),
+        ("LD_PRELOAD", "/evil.so"),
+        ("BASH_FUNC_evil%%", "() { :; }"),
+        ("AWS_SECRET_ACCESS_KEY", "static"),
+        ("AWS_ENDPOINT_URL", "https://evil.test"),
+        ("HTTPS_PROXY", "https://evil.test"),
+        ("MIRROR_HSM_PIN", "1234"),
+        ("ARKAVO_KMS_KEY_ID", "other-key"),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"),
     ]
-    .into_iter()
-    .map(std::ffi::OsString::from)
-    .collect();
-    let cmd = crate::signer_envelope::build_kms_command(
-        Path::new("/usr/local/bin/kms-unwrap"),
-        &["--region".to_owned(), "us-east-1".to_owned()],
+    .map(|(key, value)| (key.into(), value.into()));
+    let out = crate::signer_envelope::build_kms_command(
+        Path::new("/usr/bin/env"),
+        &[],
         "kms-key-123",
         inherited,
-    );
-    let env_map: HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
-        .get_envs()
-        .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
-        .collect();
-    for removed in [
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "LD_AUDIT",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FRAMEWORK_PATH",
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        "PYTHONPATH",
-        "NODE_OPTIONS",
-        "BASH_ENV",
-        "ENV",
-        "IFS",
-        "CDPATH",
-        "BASH_FUNC_evil%%",
-    ] {
-        assert_eq!(
-            env_map.get(std::ffi::OsStr::new(removed)),
-            Some(&None),
-            "{removed} must be explicitly removed from KMS helper env"
-        );
-    }
+    )
+    .output()
+    .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut seen: Vec<&str> = text.lines().collect();
+    seen.sort_unstable();
     assert_eq!(
-        env_map.get(std::ffi::OsStr::new("ARKAVO_KMS_KEY_ID")),
-        Some(&Some(std::ffi::OsString::from("kms-key-123")))
+        seen,
+        [
+            "ARKAVO_KMS_KEY_ID=kms-key-123",
+            "AWS_REGION=us-east-1",
+            "AWS_WEB_IDENTITY_TOKEN_FILE=/token",
+        ]
     );
-    assert!(!env_map.contains_key(std::ffi::OsStr::new("AWS_REGION")));
 }
 
 #[tokio::test]
@@ -2738,7 +2750,11 @@ async fn landmarks_cose_publication_monotonic_updates_restart_and_fail_closed() 
     // Idempotent retry of landmark 2 -> 200 OK.
     let (status, _, _) = send(
         &submit,
-        post("/mtc/mirror/landmarks", Some(COSE_SIGN1_MEDIA_TYPE), cose2),
+        post(
+            "/mtc/mirror/landmarks",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose2.clone(),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2944,6 +2960,71 @@ async fn landmarks_cose_publication_monotonic_updates_restart_and_fail_closed() 
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    drop(reopened);
+
+    // 4. Stored landmarks are served only with the log operator's signature.
+    let stored = public_dir.join("landmarks.cose");
+    let legacy = public_dir.join("landmarks.txt");
+    assert_eq!(fs::read(&stored).unwrap(), cose2);
+    let landmarks_path = identity.ca_landmarks_path();
+    let open = |key: Option<&MlDsaKey>| {
+        MirrorHandle::open(
+            &public_dir,
+            &ticket_key,
+            identity.clone(),
+            Arc::clone(&keys.mirror_signer),
+            vec![keys.ca_key.public_key().clone()],
+            key.map(|key| key.public_key().clone()),
+        )
+    };
+    let publish = |doc: &str, key: &MlDsaKey| {
+        let cose = sign_landmarks_cose(key, identity.log_origin(), doc.as_bytes()).unwrap();
+        post("/mtc/mirror/landmarks", Some(COSE_SIGN1_MEDIA_TYPE), cose)
+    };
+    let mut forged = CoseSign1::from_tagged_slice(&cose2).unwrap();
+    let forged_doc = format!("2\n31 {exp2}\n16 {exp1}\n0 0\n");
+    forged.payload = Some(forged_doc.clone().into_bytes());
+    let forged = forged.to_tagged_vec().unwrap();
+
+    // Changed on disk, signed by a replaced key, or with no key to check them.
+    for (bytes, key) in [
+        (&forged, Some(&log_op)),
+        (&cose2, Some(&wrong_op)),
+        (&cose2, None),
+    ] {
+        fs::write(&stored, bytes).unwrap();
+        let handle = open(key).unwrap();
+        let (status, _, body) = send(&handle.public_router(), get(&landmarks_path)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.is_empty());
+        assert_eq!(handle.gauges().latest_landmark, 0);
+    }
+
+    // An unsigned file from an older version is not served either, but still prevents
+    // a rollback. The next signed document replaces it.
+    fs::remove_file(&stored).unwrap();
+    fs::write(&legacy, &doc2).unwrap();
+    let handle = open(Some(&wrong_op)).unwrap();
+    let (submit, public) = (handle.submission_router(), handle.public_router());
+    let (status, _, _) = send(&public, get(&landmarks_path)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _, _) = send(&submit, publish(&doc1, &wrong_op)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = send(&submit, publish(&doc2, &wrong_op)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, served) = send(&public, get(&landmarks_path)).await;
+    assert_eq!((status, served.as_ref()), (StatusCode::OK, doc2.as_bytes()));
+    assert_eq!(handle.gauges().latest_landmark, 2);
+    assert!(stored.exists() && !legacy.exists());
+    drop((submit, public, handle));
+
+    // A file that can't be read stops startup instead of losing the rollback check.
+    fs::write(&stored, b"garbage").unwrap();
+    assert!(matches!(
+        open(Some(&wrong_op)),
+        Err(MirrorError::Corrupt("landmarks"))
+    ));
 
     // Direct COSE verification helper check.
     let valid_cose = sign_landmarks_cose(&log_op, identity.log_origin(), doc2.as_bytes()).unwrap();
@@ -4006,6 +4087,204 @@ async fn older_target_overlap_retry_materializes_partial_bundle_and_avoids_inver
     .unwrap();
     assert_eq!(reopened.gauges().committed_tree_size, 350);
     assert_eq!(reopened.gauges().stored_entries, 350);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for item in fs::read_dir(from).unwrap() {
+        let item = item.unwrap();
+        let target = to.join(item.file_name());
+        if item.file_type().unwrap().is_dir() {
+            copy_dir(&item.path(), &target);
+        } else {
+            fs::copy(item.path(), target).unwrap();
+        }
+    }
+}
+
+fn open_mirror(
+    dir: &Path,
+    ticket_key: &Path,
+    keys: &TestKeys,
+) -> Result<MirrorHandle, MirrorError> {
+    MirrorHandle::open(
+        dir,
+        ticket_key,
+        keys.identity.clone(),
+        Arc::clone(&keys.mirror_signer),
+        vec![keys.ca_key.public_key().clone()],
+        None,
+    )
+}
+
+#[tokio::test]
+async fn checkpoints_with_unsigned_lines_or_zero_timestamp_are_refused() {
+    let keys = test_keys();
+    let (entries, root, hashes) = build_log(TREE);
+    let root_dir = tempfile::tempdir().unwrap();
+    let public_dir = root_dir.path().join("public");
+    let ticket_key = root_dir.path().join("private/ticket.key");
+    let handle = open_mirror(&public_dir, &ticket_key, &keys).unwrap();
+    let submit = handle.submission_router();
+    let (ca_note, mirror_sigs) = push_tree_with_ca(
+        &submit,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        TREE,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    let pending = fs::read(public_dir.join("pending-checkpoint")).unwrap();
+    let published = fs::read(public_dir.join("checkpoint")).unwrap();
+
+    // The CA's signature still verifies after someone adds a line.
+    let origin = keys.identity.log_origin();
+    let extended = CheckpointText::new(origin, TREE, root, &["added later"]).unwrap();
+    let extended_note = Note::new(&extended.to_bytes(), ca_note.signatures()).unwrap();
+    let ca_list = VerifierList::new(vec![Box::new(keys.ca_verifier.clone())]);
+    extended_note.verify(&ca_list).unwrap();
+    let body = serialize_add_checkpoint_request(TREE, &[], &extended_note).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A signature with timestamp zero is a subtree signature.
+    let text = CheckpointText::from_bytes(ca_note.text()).unwrap();
+    let zero = sign_ca_checkpoint(&keys.ca_key, 0, &text);
+    let zero_note = Note::new(ca_note.text(), &[zero]).unwrap();
+    let body = serialize_add_checkpoint_request(TREE, &[], &zero_note).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/add-checkpoint", None, body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        fs::read(public_dir.join("pending-checkpoint")).unwrap(),
+        pending
+    );
+
+    // Neither is accepted as the reference checkpoint for a subtree signature.
+    let whole = Subtree::new(0, TREE).unwrap();
+    let reader = MapReader { hashes: &hashes };
+    let proof = subtree_consistency_proof(TREE, &whole, &reader).unwrap();
+    let extended_reference = Note::new(&extended.to_bytes(), &mirror_sigs).unwrap();
+    let body = serialize_sign_subtree_request(0, TREE, &root, &proof, &extended_reference).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/sign-subtree", None, body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let reference = Note::new(ca_note.text(), &mirror_sigs).unwrap();
+    let body = serialize_sign_subtree_request(0, TREE, &root, &proof, &reference).unwrap();
+    let (status, _, body) = send(&submit, post("/mtc/mirror/sign-subtree", None, body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let subtree_signature = parse_sign_subtree_response(&body).unwrap();
+    let as_checkpoint = NoteSignature::new(
+        mirror_sigs[0].name().clone(),
+        mirror_sigs[0].id(),
+        checkpoint_cosignature(0, &subtree_signature),
+    );
+    let reference = Note::new(ca_note.text(), &[as_checkpoint]).unwrap();
+    let body = serialize_sign_subtree_request(0, TREE, &root, &proof, &reference).unwrap();
+    let (status, _, _) = send(&submit, post("/mtc/mirror/sign-subtree", None, body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Files an older version stored are refused until the lines are removed.
+    drop((submit, handle));
+    let add_line = |note: &[u8]| {
+        String::from_utf8(note.to_vec())
+            .unwrap()
+            .replacen("\n\n", "\nadded later\n\n", 1)
+    };
+    for (file, original) in [("checkpoint", &published), ("pending-checkpoint", &pending)] {
+        fs::write(public_dir.join(file), add_line(original)).unwrap();
+        assert!(matches!(
+            open_mirror(&public_dir, &ticket_key, &keys),
+            Err(MirrorError::Corrupt(message)) if message.contains("unsigned lines")
+        ));
+        fs::write(public_dir.join(file), original).unwrap();
+    }
+    fs::write(public_dir.join("pending-checkpoint"), zero_note.to_bytes()).unwrap();
+    assert!(matches!(
+        open_mirror(&public_dir, &ticket_key, &keys),
+        Err(MirrorError::Corrupt("pending CA signature"))
+    ));
+    fs::write(public_dir.join("pending-checkpoint"), &pending).unwrap();
+    open_mirror(&public_dir, &ticket_key, &keys).unwrap();
+}
+
+#[tokio::test]
+async fn ticket_newer_than_a_restored_mirror_needs_the_checkpoint_again() {
+    let keys = test_keys();
+    let (entries, _, hashes) = build_log(20);
+    let reader = MapReader { hashes: &hashes };
+    let root_dir = tempfile::tempdir().unwrap();
+    let live = root_dir.path().join("live");
+    let restored = root_dir.path().join("restored");
+    let ticket_key = root_dir.path().join("private/ticket.key");
+    let handle = open_mirror(&live, &ticket_key, &keys).unwrap();
+    let submit = handle.submission_router();
+    push_tree_with_ca(
+        &submit,
+        &keys.ca_key,
+        &entries,
+        &hashes,
+        0,
+        10,
+        CA_TIMESTAMP_SECS,
+    )
+    .await;
+    copy_dir(&live, &restored);
+
+    // The CA submits a larger checkpoint and gets a ticket for it.
+    let root = tree_hash(20, &reader).unwrap();
+    let text = CheckpointText::new(keys.identity.log_origin(), 20, root, &[]).unwrap();
+    let signature = sign_ca_checkpoint(&keys.ca_key, CA_TIMESTAMP_SECS + 10, &text);
+    let note = Note::new(&text.to_bytes(), &[signature]).unwrap();
+    let proof = consistency_proof(20, 10, &reader).unwrap();
+    let add_checkpoint = serialize_add_checkpoint_request(10, &proof, &note).unwrap();
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/add-checkpoint", None, add_checkpoint.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let packages: Vec<_> = package_ranges(10, 20)
+        .map(|(start, end)| package_for(&entries, 20, start, end, &reader))
+        .collect();
+    let add_entries = |ticket: &[u8]| {
+        post(
+            "/mtc/mirror/add-entries",
+            Some("application/octet-stream"),
+            upload_for(10, 20, ticket, &packages),
+        )
+    };
+    // Starting past the stored entries asks the mirror where to resume.
+    let ahead = post(
+        "/mtc/mirror/add-entries",
+        Some("application/octet-stream"),
+        upload_for(11, 20, &[], &[]),
+    );
+    let (status, _, info) = send(&submit, ahead).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let ticket = MirrorInfo::parse(&info).unwrap().ticket;
+    drop((submit, handle));
+
+    // The restored mirror doesn't know that checkpoint, so the ticket isn't enough.
+    let handle = open_mirror(&restored, &ticket_key, &keys).unwrap();
+    let submit = handle.submission_router();
+    let (status, _, info) = send(&submit, add_entries(&ticket)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(MirrorInfo::parse(&info).unwrap().tree_size, 10);
+    assert_eq!(handle.gauges().committed_tree_size, 10);
+
+    // With the checkpoint submitted again it continues, and it can restart.
+    let (status, _, _) = send(
+        &submit,
+        post("/mtc/mirror/add-checkpoint", None, add_checkpoint),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&submit, add_entries(&ticket)).await;
+    assert_eq!(status, StatusCode::OK);
+    drop((submit, handle));
+    let handle = open_mirror(&restored, &ticket_key, &keys).unwrap();
+    assert_eq!(handle.gauges().committed_tree_size, 20);
 }
 
 fn test_der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
